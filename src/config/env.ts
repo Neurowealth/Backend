@@ -293,7 +293,7 @@ function parseByteLimit(value: string | undefined, fallback: string): string {
  *   loopback             → trust loopback addresses
  *   loopback,linklocal   → comma-separated Express trust-proxy keywords or IPs
  */
-function parseTrustProxy(
+export function parseTrustProxy(
   value: string | undefined
 ): boolean | number | string | string[] {
   if (!value?.trim()) return 1
@@ -632,6 +632,9 @@ export const config = {
       process.env.MESSAGING_SWEEP_INTERVAL_MS || '60000',
       { integer: true }
     ),
+    sendingLeaseMs: parseNumericEnv('MESSAGING_SENDING_LEASE_MS', '600000', {
+      integer: true,
+    }),
     fallbackEnabled: process.env.MESSAGING_FALLBACK_ENABLED !== 'false',
     dlqAlertThreshold: parseNumericEnv('MESSAGING_DLQ_ALERT_THRESHOLD', '5', {
       integer: true,
