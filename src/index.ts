@@ -790,37 +790,46 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'))
   process.on('SIGINT', () => gracefulShutdown('SIGINT'))
 
-  sessionCleanupHandle = scheduleSessionCleanup()
-  dataRetentionHandle = scheduleDataRetention()
-  poolMetricsHandle = schedulePoolMetrics()
-  fiatReconciliationHandle = scheduleFiatReconciliation()
-  referralPayoutHandle = scheduleReferralPayout()
-  recurringDepositsHandle = scheduleRecurringDeposits()
-  recurringWithdrawalsHandle = scheduleRecurringWithdrawals()
-  alertRulesHandle = scheduleAlertRules()
-  digestsHandle = scheduleDigests()
-  strategyMetricsHandle = scheduleStrategyMetrics()
-  // Ordered before the suggestion job so the first suggestion run sees freshly
-  // scored protocols rather than whatever was last left in the table.
-  protocolRiskScoringHandle = scheduleProtocolRiskScoring()
-  supportTicketSlaHandle = scheduleSupportTicketSla()
-  riskMetadataStalenessHandle = scheduleRiskMetadataStaleness()
-  allocationSuggestionsHandle = scheduleAllocationSuggestions()
-  attributionHandle = scheduleAttribution()
-  portfolioRiskJobHandle = schedulePortfolioRiskJob()
-  approvalExpiryHandle = scheduleApprovalExpiry()
-  reserveReconciliationHandle = scheduleReserveReconciliation()
-  messageDeliverySweepHandle = scheduleMessageDeliverySweep()
-  signerRotationHandle = scheduleSignerRotation()
-  outboundNotificationsHandle = scheduleOutboundNotifications()
-  linkedExternalWalletSyncHandle = scheduleLinkedExternalWalletSync()
-  // #532 — accrual first, then the monitor: the monitor values loans, and it
-  // must not value them on interest the accrual job has not yet recorded.
-  loanAccrualHandle = scheduleLoanAccrual()
-  loanLiquidationHandle = scheduleLoanLiquidationMonitor()
-  // #945 — automated treasury sweeps
-  treasurySweepHandle = scheduleTreasurySweeps()
-  accountRecoveryHandle = scheduleAccountRecoverySweep()
+  // API replicas can opt out of recurring work; run these on a dedicated
+  // worker deployment instead. Each scheduler still uses the shared
+  // PostgreSQL advisory lock when enabled, so multiple workers are safe.
+  if (process.env.JOBS_ENABLED !== 'false') {
+    sessionCleanupHandle = scheduleSessionCleanup()
+    dataRetentionHandle = scheduleDataRetention()
+    poolMetricsHandle = schedulePoolMetrics()
+    fiatReconciliationHandle = scheduleFiatReconciliation()
+    referralPayoutHandle = scheduleReferralPayout()
+    recurringDepositsHandle = scheduleRecurringDeposits()
+    recurringWithdrawalsHandle = scheduleRecurringWithdrawals()
+    alertRulesHandle = scheduleAlertRules()
+    digestsHandle = scheduleDigests()
+    strategyMetricsHandle = scheduleStrategyMetrics()
+    // Ordered before the suggestion job so the first suggestion run sees freshly
+    // scored protocols rather than whatever was last left in the table.
+    protocolRiskScoringHandle = scheduleProtocolRiskScoring()
+    supportTicketSlaHandle = scheduleSupportTicketSla()
+    riskMetadataStalenessHandle = scheduleRiskMetadataStaleness()
+    allocationSuggestionsHandle = scheduleAllocationSuggestions()
+    attributionHandle = scheduleAttribution()
+    portfolioRiskJobHandle = schedulePortfolioRiskJob()
+    approvalExpiryHandle = scheduleApprovalExpiry()
+    reserveReconciliationHandle = scheduleReserveReconciliation()
+    messageDeliverySweepHandle = scheduleMessageDeliverySweep()
+    signerRotationHandle = scheduleSignerRotation()
+    outboundNotificationsHandle = scheduleOutboundNotifications()
+    linkedExternalWalletSyncHandle = scheduleLinkedExternalWalletSync()
+    // #532 — accrual first, then the monitor: the monitor values loans, and it
+    // must not value them on interest the accrual job has not yet recorded.
+    loanAccrualHandle = scheduleLoanAccrual()
+    loanLiquidationHandle = scheduleLoanLiquidationMonitor()
+    // #945 — automated treasury sweeps
+    treasurySweepHandle = scheduleTreasurySweeps()
+    accountRecoveryHandle = scheduleAccountRecoverySweep()
+  } else {
+    logger.info(
+      '[Startup] JOBS_ENABLED=false; recurring job schedulers disabled'
+    )
+  }
 }
 
 // ── Process-level error guards ────────────────────────────────────────────────
