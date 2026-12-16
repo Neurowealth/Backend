@@ -46,6 +46,7 @@ import { config } from '../config/env'
 import { buildPaginationMeta } from '../utils/pagination'
 import { adminAuditExportQuerySchema } from '../validators/admin-audit-export'
 import { adminDlqInspectQuerySchema } from '../validators/admin-dlq-validators'
+import { validateFiatLimitPolicyLimits } from '../validators/fiat-limit-policy-validators'
 import {
   startImpersonation,
   endImpersonation,
@@ -1807,6 +1808,17 @@ router.put(
             'Each policy must provide non-negative numeric perTxnMax, dailyMax, monthlyMax, maxTxnsPerHour, maxTxnsPerDay and a non-empty currency',
         })
       }
+      // #914: offRampOverrides must be a strict, finite, non-negative object
+      // and the base and effective OFF_RAMP limits must keep
+      // perTxnMax <= dailyMax <= monthlyMax.
+      const limitsCheck = validateFiatLimitPolicyLimits(p)
+      if (!limitsCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          error: `Policy ${p.tier}: ${limitsCheck.error}`,
+        })
+      }
+      p.offRampOverrides = limitsCheck.offRampOverrides
     }
 
     try {

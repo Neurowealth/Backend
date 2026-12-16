@@ -273,17 +273,29 @@ export function resolveEffectivePolicy(
     DEFAULT_FIAT_LIMIT_POLICIES[tier] ??
     DEFAULT_FIAT_LIMIT_POLICIES.TIER_0
   if (direction === 'OFF_RAMP' && base.offRampOverrides) {
-    const o = base.offRampOverrides
+    const o = base.offRampOverrides as Record<string, unknown>
     return {
       ...base,
-      perTxnMax: o.perTxnMax ?? base.perTxnMax,
-      dailyMax: o.dailyMax ?? base.dailyMax,
-      monthlyMax: o.monthlyMax ?? base.monthlyMax,
-      maxTxnsPerHour: o.maxTxnsPerHour ?? base.maxTxnsPerHour,
-      maxTxnsPerDay: o.maxTxnsPerDay ?? base.maxTxnsPerDay,
+      perTxnMax: overrideLimit(o.perTxnMax, base.perTxnMax),
+      dailyMax: overrideLimit(o.dailyMax, base.dailyMax),
+      monthlyMax: overrideLimit(o.monthlyMax, base.monthlyMax),
+      maxTxnsPerHour: overrideLimit(o.maxTxnsPerHour, base.maxTxnsPerHour),
+      maxTxnsPerDay: overrideLimit(o.maxTxnsPerDay, base.maxTxnsPerDay),
     }
   }
   return base
+}
+
+/**
+ * Use an override value only when it is a finite, non-negative number (#914).
+ * Overrides are stored as JSON, so a malformed value (string, negative, NaN)
+ * must never replace the base limit: comparisons against NaN are always
+ * false and would silently disable the check.
+ */
+function overrideLimit(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? value
+    : fallback
 }
 
 /**
