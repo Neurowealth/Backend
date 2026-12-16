@@ -10,6 +10,10 @@ declare global {
       authKind?: 'session' | 'api_key'
       authScopes?: string[]
       apiKeyId?: string
+      /** Verified API key id for rate-limit bucket attribution (issue #911). */
+      rateLimitApiKeyId?: string
+      /** Guards against re-running rate-limit key verification for one request. */
+      rateLimitApiKeyLookupDone?: boolean
       apiKeyAllowWithdrawals?: boolean
       isFeatureEnabled?: (flagKey: string) => boolean
       evaluateFeatureFlag?: (flagKey: string) => FlagEvaluationResult
