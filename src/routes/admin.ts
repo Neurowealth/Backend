@@ -45,6 +45,7 @@ import { messageDeliveryService } from '../messaging'
 import { config } from '../config/env'
 import { buildPaginationMeta } from '../utils/pagination'
 import { adminAuditExportQuerySchema } from '../validators/admin-audit-export'
+import { adminDlqInspectQuerySchema } from '../validators/admin-dlq-validators'
 import {
   startImpersonation,
   endImpersonation,
@@ -580,35 +581,31 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
+      const parsedQuery = adminDlqInspectQuerySchema.safeParse(req.query)
+      if (!parsedQuery.success) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid DLQ inspect query parameters',
+          details: parsedQuery.error.issues,
+        })
+      }
+
       const {
         status,
         eventType,
-        retryCountMin = '0',
-        retryCountMax,
+        retryCountMin: minRetryCount,
+        retryCountMax: maxRetryCount,
         timeRangeStart,
         timeRangeEnd,
-        limit = '50',
-        offset = '0',
-      } = req.query
-
-      const maxLimit = Math.min(Number.parseInt(limit as string) || 50, 500)
-      const pageOffset = Math.max(0, Number.parseInt(offset as string) || 0)
-      const minRetryCount = Math.max(
-        0,
-        Number.parseInt(retryCountMin as string) || 0
-      )
-      const maxRetryCount = retryCountMax
-        ? Number.parseInt(retryCountMax as string)
-        : undefined
+        limit: maxLimit,
+        offset: pageOffset,
+      } = parsedQuery.data
 
       const allEvents = await DeadLetterQueue.getAll()
 
       let filtered = allEvents
 
-      if (
-        status &&
-        ['PENDING', 'RETRIED', 'RESOLVED'].includes(status as string)
-      ) {
+      if (status) {
         filtered = filtered.filter((e) => e.status === status)
       }
 
@@ -622,19 +619,15 @@ router.get(
       }
 
       if (timeRangeStart) {
-        const startDate = new Date(timeRangeStart as string)
-        if (!isNaN(startDate.getTime())) {
-          // e.createdAt is an ISO string (see DeadLetterQueue.toDomain) — parse
-          // before comparing against the Date bound.
-          filtered = filtered.filter((e) => new Date(e.createdAt) >= startDate)
-        }
+        const startDate = new Date(timeRangeStart)
+        // e.createdAt is an ISO string (see DeadLetterQueue.toDomain) — parse
+        // before comparing against the Date bound.
+        filtered = filtered.filter((e) => new Date(e.createdAt) >= startDate)
       }
 
       if (timeRangeEnd) {
-        const endDate = new Date(timeRangeEnd as string)
-        if (!isNaN(endDate.getTime())) {
-          filtered = filtered.filter((e) => new Date(e.createdAt) <= endDate)
-        }
+        const endDate = new Date(timeRangeEnd)
+        filtered = filtered.filter((e) => new Date(e.createdAt) <= endDate)
       }
 
       const items = filtered.slice(pageOffset, pageOffset + maxLimit)

@@ -1,4 +1,5 @@
 import { logger } from './logger'
+import { randomFloat } from './rng'
 
 export interface HttpClientConfig {
   timeoutMs: number
@@ -182,7 +183,7 @@ export class HttpClientAdapter {
       this.config.baseDelayMs * Math.pow(2, attempt),
       this.config.maxDelayMs
     )
-    const jitter = delayMs * (0.5 + Math.random() * 0.5)
+    const jitter = delayMs * (0.5 + randomFloat() * 0.5)
     return new Promise((resolve) => setTimeout(resolve, jitter))
   }
 }

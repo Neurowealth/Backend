@@ -1,5 +1,14 @@
-import crypto from 'crypto'
 import { createCustodialWallet } from '../stellar/wallet'
+import { getRedisClient } from '../config/redis'
+import { logger } from '../utils/logger'
+import { randomCode, randomUUID } from '../utils/rng'
+import {
+  RedisLockAcquisitionError,
+  consumeSharedJson,
+  getSharedJson,
+  setSharedJson,
+  withRedisLock,
+} from '../utils/sharedState'
 
 export type TelegramUser = {
   id: string
@@ -9,65 +18,227 @@ export type TelegramUser = {
   balance: number
 }
 
+/** Local mirror used by synchronous read accessors and no-Redis environments. */
 const userStore = new Map<string, TelegramUser>()
 
-const linkCodeTtlMs = 10 * 60 * 1000
+/** Fallback store for link codes when Redis is not configured/unavailable. */
+export const TELEGRAM_LINK_CODE_TTL_MS = 10 * 60 * 1000 // 10 minutes
+const LINK_CODE_SWEEP_INTERVAL_MS = 60 * 1000
 const linkCodes = new Map<
   string,
-  { code: string; chatId: string; expiresAt: number; used: boolean }
+  { code: string; chatId: string; expiresAt: number }
 >()
+
+const pendingCreations = new Map<string, Promise<TelegramUser>>()
+
+const USER_REDIS_PREFIX = 'telegram:user:'
+const LINK_REDIS_PREFIX = 'telegram:link:'
+const USER_LOCK_PREFIX = 'telegram:user-lock:'
+
+function memoryUserKey(chatId: string): string {
+  return `chat:${chatId}`
+}
+
+function redisUserKey(chatId: string): string {
+  return `${USER_REDIS_PREFIX}${chatId}`
+}
+
+function redisLinkKey(code: string): string {
+  return `${LINK_REDIS_PREFIX}${code}`
+}
+
+function cacheUser(user: TelegramUser): void {
+  userStore.set(memoryUserKey(user.chatId), user)
+}
+
+async function loadTelegramUser(chatId: string): Promise<TelegramUser | null> {
+  const cacheKey = memoryUserKey(chatId)
+  const local = userStore.get(cacheKey) ?? null
+  const redis = getRedisClient()
+  if (!redis) return local
+
+  try {
+    const remote = await getSharedJson<TelegramUser>(
+      redis,
+      redisUserKey(chatId)
+    )
+    if (remote) {
+      userStore.set(cacheKey, remote)
+      return remote
+    }
+    return local
+  } catch (error) {
+    logger.warn('[Telegram] Failed to load user from shared state', {
+      chatId,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return local
+  }
+}
+
+async function persistTelegramUser(user: TelegramUser): Promise<void> {
+  cacheUser(user)
+  const redis = getRedisClient()
+  if (!redis) return
+
+  try {
+    await setSharedJson(redis, redisUserKey(user.chatId), user)
+  } catch (error) {
+    logger.warn('[Telegram] Failed to persist user to shared state', {
+      chatId: user.chatId,
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
+/** Sweep expired in-memory link codes; Redis keys expire automatically. */
+export function cleanupExpiredTelegramLinkCodes(
+  now: number = Date.now()
+): number {
+  let removed = 0
+  for (const [code, record] of linkCodes) {
+    if (record.expiresAt <= now) {
+      linkCodes.delete(code)
+      removed++
+    }
+  }
+  return removed
+}
+
+const linkCodeCleanupTimer = setInterval(
+  () => cleanupExpiredTelegramLinkCodes(),
+  LINK_CODE_SWEEP_INTERVAL_MS
+)
+linkCodeCleanupTimer.unref?.()
 
 export function clearTelegramUsersForTests(): void {
   userStore.clear()
   linkCodes.clear()
+  pendingCreations.clear()
 }
 
 export function getTelegramUser(chatId: string): TelegramUser | null {
-  return userStore.get(`chat:${chatId}`) ?? null
+  return userStore.get(memoryUserKey(chatId)) ?? null
+}
+
+async function createTelegramUserWithLock(
+  chatId: string
+): Promise<TelegramUser> {
+  const create = async (): Promise<TelegramUser> => {
+    // Double-check after acquiring the lock: another pod/request may have
+    // completed creation while we were waiting.
+    const existing = await loadTelegramUser(chatId)
+    if (existing) return existing
+
+    const userId = randomUUID()
+    const wallet = await createCustodialWallet(userId)
+    const user: TelegramUser = {
+      id: userId,
+      chatId,
+      linked: false,
+      walletAddress: wallet.publicKey,
+      balance: 0,
+    }
+
+    await persistTelegramUser(user)
+    return user
+  }
+
+  const redis = getRedisClient()
+  if (!redis) return create()
+
+  try {
+    return await withRedisLock(
+      redis,
+      `${USER_LOCK_PREFIX}${chatId}`,
+      30_000,
+      create
+    )
+  } catch (error) {
+    if (error instanceof RedisLockAcquisitionError && !error.timedOut) {
+      logger.warn('[Telegram] Redis lock unavailable, creating user locally', {
+        chatId,
+        error: error.message,
+      })
+      return create()
+    }
+    throw error
+  }
 }
 
 export async function createOrGetTelegramUser(
   chatId: string
 ): Promise<TelegramUser> {
-  const existing = getTelegramUser(chatId)
+  const existing = await loadTelegramUser(chatId)
   if (existing) return existing
 
-  const userId = crypto.randomUUID()
-  const wallet = await createCustodialWallet(userId)
-  const user: TelegramUser = {
-    id: userId,
-    chatId,
-    linked: false,
-    walletAddress: wallet.publicKey,
-    balance: 0,
-  }
+  const inFlight = pendingCreations.get(chatId)
+  if (inFlight) return inFlight
 
-  userStore.set(`chat:${chatId}`, user)
-  return user
+  const promise = createTelegramUserWithLock(chatId)
+  pendingCreations.set(chatId, promise)
+  try {
+    return await promise
+  } finally {
+    if (pendingCreations.get(chatId) === promise) {
+      pendingCreations.delete(chatId)
+    }
+  }
 }
 
-export function createLinkCode(chatId: string): string {
-  const code = `TLG-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
-  linkCodes.set(code, {
-    code,
-    chatId,
-    expiresAt: Date.now() + linkCodeTtlMs,
-    used: false,
-  })
+export async function createLinkCode(chatId: string): Promise<string> {
+  const code = `TLG-${randomCode(6)}`
+  const expiresAt = Date.now() + TELEGRAM_LINK_CODE_TTL_MS
+
+  const redis = getRedisClient()
+  if (redis) {
+    try {
+      await setSharedJson(
+        redis,
+        redisLinkKey(code),
+        { chatId, expiresAt },
+        TELEGRAM_LINK_CODE_TTL_MS
+      )
+      return code
+    } catch (error) {
+      logger.warn('[Telegram] Failed to store link code in shared state', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  linkCodes.set(code, { code, chatId, expiresAt })
   return code
 }
 
-export function consumeLinkCode(code: string): string | null {
-  const record = linkCodes.get(code)
-  if (!record || record.used) return null
-
-  if (Date.now() > record.expiresAt) {
-    linkCodes.delete(code)
-    return null
+export async function consumeLinkCode(code: string): Promise<string | null> {
+  const redis = getRedisClient()
+  if (redis) {
+    try {
+      // Atomic GET+DEL ensures a code works exactly once across all pods.
+      const record = await consumeSharedJson<{
+        chatId: string
+        expiresAt?: number
+      }>(redis, redisLinkKey(code))
+      if (!record) return null
+      if (
+        typeof record.expiresAt === 'number' &&
+        record.expiresAt <= Date.now()
+      ) {
+        return null
+      }
+      return record.chatId
+    } catch (error) {
+      logger.warn('[Telegram] Failed to consume link code from Redis', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
 
-  record.used = true
-  linkCodes.set(code, record)
+  const record = linkCodes.get(code)
+  if (!record) return null
+  linkCodes.delete(code)
+  if (Date.now() > record.expiresAt) return null
   return record.chatId
 }
 
@@ -75,14 +246,14 @@ export async function linkTelegramChat(
   chatId: string,
   code: string
 ): Promise<TelegramUser> {
-  const linkedChatId = consumeLinkCode(code)
+  const linkedChatId = await consumeLinkCode(code)
   if (!linkedChatId) {
     throw new Error('Invalid or expired link code')
   }
 
   const user = await createOrGetTelegramUser(chatId)
   user.linked = true
-  userStore.set(`chat:${chatId}`, user)
+  await persistTelegramUser(user)
   return user
 }
 
@@ -98,7 +269,19 @@ export function decrementBalance(chatId: string, amount: number): number {
   const user = getTelegramUser(chatId)
   if (!user) throw new Error('User not found')
   user.balance = Math.max(0, user.balance - amount)
-  userStore.set(`chat:${chatId}`, user)
+  cacheUser(user)
+
+  const redis = getRedisClient()
+  if (redis) {
+    void setSharedJson(redis, redisUserKey(user.chatId), user).catch(
+      (error) => {
+        logger.warn('[Telegram] Failed to persist balance update', {
+          chatId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    )
+  }
   return user.balance
 }
 

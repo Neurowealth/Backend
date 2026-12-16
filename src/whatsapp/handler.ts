@@ -520,7 +520,7 @@ export async function handleWhatsAppMessage(
   if (!user.verified) {
     const codeFromMessage = extractOtpCode(message)
     if (codeFromMessage) {
-      const success = verifyOtp(normalizedPhone, codeFromMessage)
+      const success = await verifyOtp(normalizedPhone, codeFromMessage)
       if (success) {
         // Verified: show the wallet address and the command menu.
         const wallet = getUserWalletAddress(normalizedPhone)
@@ -538,7 +538,7 @@ export async function handleWhatsAppMessage(
 
     // Send OTP for new user or re-send if not verified
     // (each non-code message from an unverified user generates a fresh code)
-    const otp = generateOtp(normalizedPhone)
+    const otp = await generateOtp(normalizedPhone)
     return { body: formatOtpMessage(otp) }
   }
 
