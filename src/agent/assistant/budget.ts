@@ -31,12 +31,26 @@ function rollWindow(
   return counter
 }
 
+export interface BudgetReservation {
+  userId: string
+  reservedTokens: number
+  globalWindowStartedAt: number
+  userWindowStartedAt: number
+  settled: boolean
+}
+
 export interface BudgetCheck {
   allowed: boolean
   reason?: 'per_user' | 'global'
+  reservation?: BudgetReservation
 }
 
-/** Check whether `estimatedTokens` more can be spent right now, without consuming. */
+/**
+ * Check whether `estimatedTokens` more can be spent right now and, if allowed,
+ * synchronously reserve them against both the global and per-user counters so
+ * concurrent requests cannot bypass the budget before actual usage is known.
+ * Call `settleBudget` in a `finally` block once actual token usage is known.
+ */
 export function checkBudget(
   userId: string,
   estimatedTokens: number
@@ -69,7 +83,72 @@ export function checkBudget(
     return { allowed: false, reason: 'per_user' }
   }
 
-  return { allowed: true }
+  globalCounter.tokens += estimatedTokens
+  rolled.tokens += estimatedTokens
+  perUserCounters.set(userId, rolled)
+
+  return {
+    allowed: true,
+    reservation: {
+      userId,
+      reservedTokens: estimatedTokens,
+      globalWindowStartedAt: globalCounter.windowStartedAt,
+      userWindowStartedAt: rolled.windowStartedAt,
+      settled: false,
+    },
+  }
+}
+
+/**
+ * Settle a prior `checkBudget` reservation against actual token spend.
+ * Safe to call in a `finally` block on both success and partial-round failures.
+ */
+export function settleBudget(
+  reservation: BudgetReservation,
+  actualTokens: number
+): void {
+  if (reservation.settled) return
+  reservation.settled = true
+
+  const spend = Math.max(0, actualTokens)
+  const now = Date.now()
+
+  globalCounter = rollWindow(
+    globalCounter,
+    config.assistant.globalBudgetWindowMs,
+    now
+  )
+  if (globalCounter.windowStartedAt === reservation.globalWindowStartedAt) {
+    globalCounter.tokens = Math.max(
+      0,
+      globalCounter.tokens - reservation.reservedTokens + spend
+    )
+  } else {
+    globalCounter.tokens += spend
+  }
+
+  const existing = perUserCounters.get(reservation.userId) ?? {
+    tokens: 0,
+    windowStartedAt: now,
+  }
+  const rolled = rollWindow(
+    existing,
+    config.assistant.perUserBudgetWindowMs,
+    now
+  )
+  if (rolled.windowStartedAt === reservation.userWindowStartedAt) {
+    rolled.tokens = Math.max(
+      0,
+      rolled.tokens - reservation.reservedTokens + spend
+    )
+  } else {
+    rolled.tokens += spend
+  }
+  perUserCounters.set(reservation.userId, rolled)
+
+  if (spend > 0) {
+    recordAssistantTokenSpend(spend)
+  }
 }
 
 /** Record actual token spend after a model call completes. */
@@ -96,6 +175,11 @@ export function recordSpend(userId: string, tokens: number): void {
   perUserCounters.set(userId, rolled)
 
   recordAssistantTokenSpend(tokens)
+}
+
+/** Test seam: read current per-user token spend in the active window. */
+export function getPerUserTokenSpendForTests(userId: string): number {
+  return perUserCounters.get(userId)?.tokens ?? 0
 }
 
 /** Test seam. */
