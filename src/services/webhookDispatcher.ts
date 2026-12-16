@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import db from '../db'
 import { logger } from '../utils/logger'
 import { buildSignatureHeader } from '../utils/webhookSignature'
+import { secureRandomJitter } from '../utils/secureRandom'
 import { validateSsrfUrl } from '../utils/ssrfGuard'
 import type { WebhookEvent } from '../validators/webhook-validators'
 import {
@@ -33,7 +34,7 @@ async function sleep(ms: number): Promise<void> {
 
 function fullJitterDelay(attempt: number): number {
   const max = BASE_DELAY_MS * 2 ** (attempt - 1)
-  return Math.floor(Math.random() * max)
+  return secureRandomJitter(max)
 }
 
 function getSigningSecrets(sub: SubscriptionRow): string[] {

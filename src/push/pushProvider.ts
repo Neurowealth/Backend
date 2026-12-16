@@ -1,4 +1,5 @@
 import { logger } from '../utils/logger'
+import { secureRandomUUID } from '../utils/secureRandom'
 import { sign } from 'node:crypto'
 import jwt from 'jsonwebtoken'
 import http2 from 'node:http2'
@@ -47,7 +48,7 @@ export class MockPushProvider implements PushProvider {
     this.sentMessages.push(message)
     if (this.sentMessages.length > 1000) this.sentMessages.shift()
     // Timestamp plus a short random suffix keeps IDs unique within a run
-    const messageId = `push_mock_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    const messageId = `push_mock_${Date.now()}_${secureRandomUUID()}`
     logger.info('[MockPushProvider] Recorded push', { messageId })
     return { messageId, provider: this.name, success: true }
   }

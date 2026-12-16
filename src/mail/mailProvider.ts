@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { logger } from '../utils/logger'
 import { enqueueOutboundNotification } from '../services/outboundNotifications'
+import { secureRandomUUID } from '../utils/secureRandom'
 import { mailWebhookRejectionsTotal } from '../utils/metrics'
 import {
   createSnsSignatureVerifier,
@@ -111,7 +112,7 @@ export class MockMailProvider implements MailProvider {
       throw new Error('Email message must include a plaintext part')
     }
     this.sentMessages.push(message)
-    const messageId = `msg_mock_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    const messageId = `msg_mock_${Date.now()}_${secureRandomUUID()}`
     logger.info(
       `[MockMailProvider] Sent email to ${message.to}: ${message.subject}`
     )

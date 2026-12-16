@@ -1,5 +1,6 @@
 import db from '../db'
 import { logger } from '../utils/logger'
+import { secureRandomJitter } from '../utils/secureRandom'
 import {
   outboundNotificationAttempts,
   outboundNotificationDlqSize,
@@ -88,7 +89,7 @@ async function deliver(notification: NotificationRecord): Promise<string> {
 
 function retryDelayMs(attempt: number): number {
   const ceiling = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** (attempt - 1))
-  return Math.floor(Math.random() * ceiling)
+  return secureRandomJitter(ceiling)
 }
 
 export async function dispatchOutboundNotifications(): Promise<void> {
