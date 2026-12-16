@@ -45,6 +45,8 @@ import { messageDeliveryService } from '../messaging'
 import { config } from '../config/env'
 import { buildPaginationMeta } from '../utils/pagination'
 import { adminAuditExportQuerySchema } from '../validators/admin-audit-export'
+import { dlqInspectQuerySchema } from '../validators/admin-dlq'
+import { validate } from '../middleware/validate'
 import {
   startImpersonation,
   endImpersonation,
@@ -572,6 +574,7 @@ router.get(
 router.get(
   '/dlq/inspect',
   requireAdminScope('dlq:read'),
+  validate({ query: dlqInspectQuerySchema }),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
@@ -583,23 +586,20 @@ router.get(
       const {
         status,
         eventType,
-        retryCountMin = '0',
+        retryCountMin,
         retryCountMax,
         timeRangeStart,
         timeRangeEnd,
         limit = '50',
         offset = '0',
-      } = req.query
+      } = req.query as Record<string, any>
 
       const maxLimit = Math.min(Number.parseInt(limit as string) || 50, 500)
       const pageOffset = Math.max(0, Number.parseInt(offset as string) || 0)
-      const minRetryCount = Math.max(
-        0,
-        Number.parseInt(retryCountMin as string) || 0
-      )
-      const maxRetryCount = retryCountMax
-        ? Number.parseInt(retryCountMax as string)
-        : undefined
+      // retryCountMin/Max were validated and coerced to non-negative integers
+      // by dlqInspectQuerySchema before this handler runs.
+      const minRetryCount = (retryCountMin as number | undefined) ?? 0
+      const maxRetryCount = retryCountMax as number | undefined
 
       const allEvents = await DeadLetterQueue.getAll()
 
