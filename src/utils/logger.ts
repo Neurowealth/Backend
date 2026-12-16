@@ -3,20 +3,11 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { trace } from '@opentelemetry/api'
 import { getCorrelationId } from './correlation'
+import { loggingFileTransportsDegraded } from './metrics'
 
-// Ensure logs directory exists with fail-safe handling
+// Ensure logs directory exists with fail-safe handling (initialized below,
+// after the structured degradation reporter is defined).
 const logsDir = path.join(process.cwd(), 'logs')
-try {
-  if (!fs.existsSync(logsDir)) {
-    fs.mkdirSync(logsDir, { recursive: true })
-  }
-} catch (error) {
-  // If we can't create logs directory, fall back to console-only logging
-  console.error(
-    '[Logger] Failed to create logs directory, using console-only:',
-    error
-  )
-}
 
 // Deny-list field keys (matched case-insensitively anywhere in the key name)
 export const DENY_LIST_KEYS = [
@@ -127,6 +118,65 @@ function redactSensitiveData(message: string): string {
   }
 
   return redacted
+}
+
+export type LoggingDegradationPhase = 'directory_init' | 'file_transport_init'
+
+export interface LoggingDegradationPayload {
+  level: 'error'
+  event: 'logging.file_transports_degraded'
+  component: 'logger'
+  fallback: 'console-only'
+  phase: LoggingDegradationPhase
+  error: { name: string; message: string }
+  timestamp: string
+}
+
+let fileLoggingDegraded = false
+
+/**
+ * Emit a structured, redacted bootstrap error and flag the degradation metric
+ * whenever file logging cannot be initialized. The process keeps running with
+ * the console transport, but operators get an alertable metric and parsable
+ * log entry instead of an unstructured `console.error` call.
+ */
+export function reportLoggingDegradation(
+  phase: LoggingDegradationPhase,
+  error: unknown
+): LoggingDegradationPayload {
+  fileLoggingDegraded = true
+  loggingFileTransportsDegraded.set(1)
+
+  const payload: LoggingDegradationPayload = {
+    level: 'error',
+    event: 'logging.file_transports_degraded',
+    component: 'logger',
+    fallback: 'console-only',
+    phase,
+    error:
+      error instanceof Error
+        ? { name: error.name, message: redactSensitiveData(error.message) }
+        : { name: typeof error, message: redactSensitiveData(String(error)) },
+    timestamp: new Date().toISOString(),
+  }
+
+  console.error(JSON.stringify(payload))
+  return payload
+}
+
+/** True when file transports could not be initialized at bootstrap. */
+export function isFileLoggingDegraded(): boolean {
+  return fileLoggingDegraded
+}
+
+// Ensure logs directory exists, degrading to console-only if it cannot be
+// created. Reported through the same structured path as transport failures.
+try {
+  if (!fs.existsSync(logsDir)) {
+    fs.mkdirSync(logsDir, { recursive: true })
+  }
+} catch (error) {
+  reportLoggingDegradation('directory_init', error)
 }
 
 /**
@@ -338,7 +388,7 @@ if (fs.existsSync(logsDir) && fs.statSync(logsDir).isDirectory()) {
       })
     )
   } catch (error) {
-    console.error('[Logger] Failed to add file transports:', error)
+    reportLoggingDegradation('file_transport_init', error)
   }
 }
 

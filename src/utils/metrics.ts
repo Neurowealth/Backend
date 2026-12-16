@@ -232,6 +232,14 @@ export const agentBreakerTripsTotal = new client.Counter({
   registers: [register],
 })
 
+// ── Logging Bootstrap Metrics ───────────────────────────────────────────────────
+
+export const loggingFileTransportsDegraded = new client.Gauge({
+  name: 'logging_file_transports_degraded',
+  help: '1 when file log transports failed to initialize and logging fell back to console-only',
+  registers: [register],
+})
+
 // ── Health Check Metrics ────────────────────────────────────────────────────────
 
 export const healthDependencyStatus = new client.Gauge({
