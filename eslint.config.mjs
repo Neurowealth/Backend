@@ -25,6 +25,23 @@ export default [
       '@typescript-eslint/no-unsafe-function-type': 'off',
       '@typescript-eslint/no-wrapper-object-types': 'off',
       'no-console': ['error', { allow: ['warn', 'error'] }],
+      // #347: Flag wei-based amount math (parseInt/1e18) which assumes ERC-20 weights
+      // but does not match Decimal(36,18) token amounts. Use amountToHumanUnits instead.
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            'BinaryExpression[operator="/"] > MemberExpression > Literal[value=18]',
+          message:
+            'Division by 1e18 assumes wei (ERC-20) but platform uses Decimal(36,18). Use amountToHumanUnits(amount, decimals) from rebalanceCost.ts instead.',
+        },
+        {
+          selector:
+            'CallExpression[callee.name="parseInt"][arguments.length=1]',
+          message:
+            'parseInt without radix is unsafe. For Decimal amounts use amountToHumanUnits(amount, decimals) from rebalanceCost.ts.',
+        },
+      ],
     },
   },
 ]

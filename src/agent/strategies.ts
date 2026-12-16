@@ -113,26 +113,6 @@ export function rankCandidates(
   })
 }
 
-function estimateRebalanceCosts(
-  amount: string,
-  maxGasPercent: number
-): {
-  gasFeePercent: number
-  slippagePercent: number
-  totalCostPercent: number
-} {
-  const gasEstimateUSD = 0.5
-  const amountUSD = parseInt(amount) / 1e18
-  const gasFeePercent = amountUSD > 0 ? (gasEstimateUSD / amountUSD) * 100 : 0
-  const slippagePercent = Math.min(maxGasPercent * 0.5, 0.25)
-
-  return {
-    gasFeePercent: Math.min(gasFeePercent, maxGasPercent),
-    slippagePercent,
-    totalCostPercent: Math.min(gasFeePercent + slippagePercent, maxGasPercent),
-  }
-}
-
 export class MaxYieldStrategy implements RebalanceStrategy {
   readonly name: StrategyName = 'MAX_YIELD'
 
@@ -455,13 +435,18 @@ export class TargetAllocationStrategy implements RebalanceStrategy {
     const ratio = highestTarget > 0 ? currentTarget / highestTarget : 1
 
     if (ratio < 1 - this.targetDeviationThreshold) {
-      const costs = estimateRebalanceCosts(
-        totalAmount,
-        thresholds.maxGasPercent
-      )
+      const costs = estimateRebalanceCost({
+        fromProtocol: currentProtocol,
+        toProtocol: highestTargetProtocol,
+        amount: totalAmount,
+        assetDecimals: 18, // Decimal(36,18) column
+        feeSnapshot: params.feeSnapshot,
+        protocolEntryExitBps: params.protocolEntryExitBps,
+        opsInRebalance: 1,
+      })
 
       if (
-        costs.totalCostPercent >= thresholds.maxGasPercent ||
+        costs.totalCostPct >= thresholds.maxGasPercent ||
         totalAmount === '0'
       ) {
         return {
@@ -481,8 +466,9 @@ export class TargetAllocationStrategy implements RebalanceStrategy {
         currentTarget: `${currentTarget}%`,
         highestTarget: `${highestTarget}%`,
         ratio: ratio.toFixed(2),
-        gasCost: costs.gasFeePercent.toFixed(4),
-        slippage: costs.slippagePercent.toFixed(4),
+        networkFeePercent: costs.networkFeePctOfAmount.toFixed(4),
+        priceImpactBps: costs.priceImpactBps,
+        totalCostPercent: costs.totalCostPct.toFixed(4),
       })
 
       return {
