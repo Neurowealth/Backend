@@ -1181,31 +1181,35 @@ export async function listConversionsForReview(): Promise<any[]> {
  */
 export const listFlaggedConversions = listConversionsForReview
 
+export interface ReferralLeaderboardEntry {
+  /** 1-based position across pages, so callers need no internal user id. */
+  rank: number
+  code: string
+  conversions: number
+  /** Only present when the owner explicitly opted in (#908). */
+  displayName?: string | null
+}
+
 /**
  * Referral leaderboard: top referrers by confirmed conversion count.
  * Returns users sorted by number of accepted referrals, paginated.
+ *
+ * #908 — this endpoint is public, so it never returns `ownerId` (an internal
+ * user UUID) and only returns a display name for users who opted in through
+ * `User.showOnReferralLeaderboard`. The query string cannot override consent.
  */
 export async function referralLeaderboard(
   page: number = 1,
-  limit: number = 20,
-  includeDisplayName: boolean = false
-): Promise<
-  {
-    ownerId: string
-    code: string
-    conversions: number
-    displayName?: string | null
-  }[]
-> {
+  limit: number = 20
+): Promise<ReferralLeaderboardEntry[]> {
   const codes = await db.referralCode.findMany({
     include: {
-      owner: includeDisplayName
-        ? {
-            select: {
-              displayName: true,
-            },
-          }
-        : false,
+      owner: {
+        select: {
+          displayName: true,
+          showOnReferralLeaderboard: true,
+        },
+      },
       _count: {
         select: {
           conversions: {
@@ -1219,12 +1223,14 @@ export async function referralLeaderboard(
     take: limit,
   })
 
-  return codes.map((c) => ({
-    ownerId: c.ownerUserId,
+  const offset = (page - 1) * limit
+
+  return codes.map((c, index) => ({
+    rank: offset + index + 1,
     code: c.code,
     conversions: c._count.conversions,
-    ...(includeDisplayName
-      ? { displayName: (c as any).owner?.displayName ?? null }
+    ...(c.owner?.showOnReferralLeaderboard
+      ? { displayName: c.owner.displayName ?? null }
       : {}),
   }))
 }

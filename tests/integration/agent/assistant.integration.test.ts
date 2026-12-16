@@ -63,6 +63,11 @@ jest.mock('../../../src/config/redis', () => ({
   cacheDel: jest.fn().mockResolvedValue(undefined),
 }))
 
+const mockIsFeatureEnabled = jest.fn().mockReturnValue(true)
+jest.mock('../../../src/config/featureFlags', () => ({
+  isFeatureEnabled: (...args: unknown[]) => mockIsFeatureEnabled(...args),
+}))
+
 import { handleAssistantMessage } from '../../../src/agent/assistant/assistant'
 import { clearAllPendingToolConfirmations } from '../../../src/agent/assistant/confirmations'
 import { resetBudgetsForTests } from '../../../src/agent/assistant/budget'
@@ -87,6 +92,7 @@ const USER_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 describe('assistant orchestrator (#318)', () => {
   beforeEach(() => {
     jest.clearAllMocks()
+    mockIsFeatureEnabled.mockReturnValue(true)
     clearAllPendingToolConfirmations()
     resetBudgetsForTests()
   })
@@ -247,6 +253,25 @@ describe('assistant orchestrator (#318)', () => {
     // The rejected call must have been fed back to the model as a tool_result,
     // not silently dropped — the second create() call is the follow-up round.
     expect(mockCreate).toHaveBeenCalledTimes(2)
+  })
+
+  it('never calls the planner or a tool when ai_assistant_tool_calling is disabled', async () => {
+    mockIsFeatureEnabled.mockReturnValue(false)
+
+    const reply = await handleAssistantMessage({
+      userId: USER_ID,
+      channel: 'api',
+      message: 'withdraw 25 usdc',
+    })
+
+    expect(mockIsFeatureEnabled).toHaveBeenCalledWith(
+      'ai_assistant_tool_calling',
+      { entityId: USER_ID }
+    )
+    expect(mockCreate).not.toHaveBeenCalled()
+    expect(mockExecuteWithdraw).not.toHaveBeenCalled()
+    expect(reply.usedFallback).toBe(true)
+    expect(reply.text).toMatch(/specific command/i)
   })
 
   it('degrades gracefully to a fallback reply when the model is unavailable', async () => {

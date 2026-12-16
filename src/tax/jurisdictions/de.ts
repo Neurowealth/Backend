@@ -24,7 +24,9 @@ export const deProfile: TaxProfile = {
   displayName: 'Germany',
   taxYearFor,
   holdingPeriod: {
-    longTermThresholdDays: 366,
+    // §23 EStG: "more than one year" — exactly 12 calendar months is short.
+    longTermThresholdMonths: 12,
+    longTermThresholdInclusive: false,
     longTermEffect: { kind: 'FULL_EXEMPTION' },
   },
   lossMatching: {

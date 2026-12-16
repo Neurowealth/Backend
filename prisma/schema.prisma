@@ -350,6 +350,9 @@ model User {
   walletAddress       String           @unique
   network             Network          @default(MAINNET)
   displayName         String?
+  // #908 — explicit opt-in before the public referral leaderboard shows this
+  // user's display name. Internal ids (ownerId) are never exposed there.
+  showOnReferralLeaderboard Boolean     @default(false)
   email               String?          @unique
   avatarUrl           String?
   // E.164 WhatsApp number, when known. Nullable because most users onboard via

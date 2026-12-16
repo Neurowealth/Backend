@@ -6,6 +6,13 @@ import {
   resetHub,
 } from '../../../src/events/hub'
 import type { UserEventEnvelope } from '../../../src/events/types'
+import { authenticateStreamRequest } from '../../../src/middleware/streamAuth'
+import {
+  getSseConnectionCount,
+  resetSseConnectionsForTests,
+} from '../../../src/sse/registry'
+import { closeUserSockets } from '../../../src/ws/server'
+import { config } from '../../../src/config/env'
 import db from '../../../src/db'
 
 jest.mock('../../../src/db', () => ({
@@ -53,6 +60,13 @@ describe('SSE Handler lifecycle and gap-free replay', () => {
   beforeEach(() => {
     jest.clearAllMocks()
     resetHub()
+    resetSseConnectionsForTests()
+    ;(authenticateStreamRequest as jest.Mock).mockResolvedValue({
+      ok: true,
+      viewerUserId: 'user-1',
+      streamUserId: 'user-1',
+      allowedTopics: ['transfers', 'trades'],
+    })
     mockDb.userEvent = {
       findMany: jest.fn().mockResolvedValue([]),
       findFirst: jest.fn().mockResolvedValue(null),
@@ -61,7 +75,30 @@ describe('SSE Handler lifecycle and gap-free replay', () => {
 
   afterEach(() => {
     resetHub()
+    resetSseConnectionsForTests()
   })
+
+  function makeOpenStream() {
+    const req: any = new EventEmitter()
+    req.headers = {}
+    req.query = { topics: 'transfers' }
+    const writes: string[] = []
+    const res: any = {
+      setHeader: jest.fn(),
+      flushHeaders: jest.fn(),
+      write: jest.fn((chunk: string) => {
+        writes.push(chunk)
+        return true
+      }),
+      end: jest.fn(),
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+      destroyed: false,
+      writableEnded: false,
+      writableLength: 0,
+    }
+    return { req, res, writes }
+  }
 
   it('cleans up timers and subscriptions on client disconnect during replay', async () => {
     jest.useFakeTimers()
@@ -195,5 +232,72 @@ describe('SSE Handler lifecycle and gap-free replay', () => {
     // Disconnect and assert cleanup
     req.emit('close')
     expect(countLocalSubscribers()).toBe(0)
+  })
+
+  it('returns 429 once the per-user SSE connection cap is reached', async () => {
+    const cap = config.websocket.maxConnectionsPerUser
+    const open: Array<{ req: any; res: any }> = []
+
+    for (let i = 0; i < cap; i++) {
+      const stream = makeOpenStream()
+      open.push(stream)
+      await handleSseConnection(stream.req, stream.res)
+      expect(stream.res.flushHeaders).toHaveBeenCalled()
+    }
+    expect(getSseConnectionCount()).toBe(cap)
+
+    const overCap = makeOpenStream()
+    await handleSseConnection(overCap.req, overCap.res)
+
+    expect(overCap.res.status).toHaveBeenCalledWith(429)
+    expect(overCap.res.json).toHaveBeenCalledWith(
+      expect.objectContaining({ error: expect.any(String) })
+    )
+    expect(overCap.res.flushHeaders).not.toHaveBeenCalled()
+    expect(getSseConnectionCount()).toBe(cap)
+
+    for (const stream of open) stream.req.emit('close')
+    expect(getSseConnectionCount()).toBe(0)
+  })
+
+  it('closes an open SSE response when the session recheck fails', async () => {
+    jest.useFakeTimers()
+    const recheck = jest.fn().mockResolvedValue({
+      ok: false,
+      message: 'Session revoked',
+    })
+    ;(authenticateStreamRequest as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      viewerUserId: 'user-1',
+      streamUserId: 'user-1',
+      allowedTopics: ['transfers', 'trades'],
+      recheck,
+    })
+
+    const { req, res, writes } = makeOpenStream()
+    await handleSseConnection(req, res)
+    expect(getSseConnectionCount()).toBe(1)
+
+    await jest.advanceTimersByTimeAsync(config.websocket.sessionRecheckMs + 1)
+
+    expect(recheck).toHaveBeenCalled()
+    expect(writes.join('')).toContain('event: session_revoked')
+    expect(res.end).toHaveBeenCalled()
+    expect(getSseConnectionCount()).toBe(0)
+    expect(countLocalSubscribers()).toBe(0)
+    jest.useRealTimers()
+  })
+
+  it('closeUserSockets also ends matching SSE responses', async () => {
+    const { req, res, writes } = makeOpenStream()
+    await handleSseConnection(req, res)
+    expect(getSseConnectionCount()).toBe(1)
+
+    const closed = closeUserSockets('user-1', 'Session revoked')
+
+    expect(closed).toBe(1)
+    expect(writes.join('')).toContain('event: session_revoked')
+    expect(res.end).toHaveBeenCalled()
+    expect(getSseConnectionCount()).toBe(0)
   })
 })

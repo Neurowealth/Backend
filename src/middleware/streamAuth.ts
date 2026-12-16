@@ -4,7 +4,7 @@ import { config, JwtAdapter } from '../config'
 import db from '../db'
 import { logger } from '../utils/logger'
 import { USER_EVENT_TOPICS, type UserEventTopic } from '../events/types'
-import { verifySessionToken } from '../ws/auth'
+import { verifySessionById, verifySessionToken } from '../ws/auth'
 import { safeEqual } from '../utils/safeCompare'
 
 const STREAM_TICKET_SECRET = config.jwt.seed
@@ -16,6 +16,8 @@ export interface StreamTicketPayload {
   streamUserId: string
   allowedTopics: UserEventTopic[]
   exp: number
+  /** Session the ticket was minted from, for the long-lived SSE recheck. */
+  sessionId?: string
 }
 
 /**
@@ -24,7 +26,8 @@ export interface StreamTicketPayload {
 export function createStreamTicket(
   viewerUserId: string,
   streamUserId: string = viewerUserId,
-  allowedTopics: UserEventTopic[] = [...USER_EVENT_TOPICS]
+  allowedTopics: UserEventTopic[] = [...USER_EVENT_TOPICS],
+  sessionId?: string
 ): string {
   const ticketId = crypto.randomUUID()
   const exp = Math.floor(Date.now() / 1000) + 60 // 60s TTL
@@ -35,6 +38,7 @@ export function createStreamTicket(
     streamUserId,
     allowedTopics,
     exp,
+    ...(sessionId ? { sessionId } : {}),
   }
 
   const payloadStr = JSON.stringify(payload)
@@ -109,6 +113,11 @@ export async function authenticateStreamRequest(
   streamUserId?: string
   allowedTopics?: UserEventTopic[]
   error?: string
+  /**
+   * Re-verifies the underlying session for a long-lived connection (SSE).
+   * Reuses the WS session checks; absent only for legacy sessionless tickets.
+   */
+  recheck?: () => Promise<{ ok: boolean; message?: string }>
 }> {
   // 1. Check ticket param (for SSE EventSource)
   const ticket = typeof query.ticket === 'string' ? query.ticket.trim() : null
@@ -120,11 +129,13 @@ export async function authenticateStreamRequest(
         error: 'Invalid, expired, or already-used stream ticket',
       }
     }
+    const sessionId = ticketPayload.sessionId
     return {
       ok: true,
       viewerUserId: ticketPayload.viewerUserId,
       streamUserId: ticketPayload.streamUserId,
       allowedTopics: ticketPayload.allowedTopics,
+      recheck: sessionId ? () => verifySessionById(sessionId) : undefined,
     }
   }
 
@@ -146,6 +157,7 @@ export async function authenticateStreamRequest(
       viewerUserId: verified.userId,
       streamUserId: verified.userId,
       allowedTopics: [...USER_EVENT_TOPICS],
+      recheck: () => verifySessionToken(bearerToken),
     }
   }
 

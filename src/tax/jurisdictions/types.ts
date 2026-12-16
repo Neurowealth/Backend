@@ -23,8 +23,17 @@ export interface TaxYearBoundary {
 }
 
 export interface HoldingPeriodRule {
-  /** Calendar days held at/after which the long-term treatment applies. */
-  longTermThresholdDays: number
+  /**
+   * Whole calendar months held before the long-term treatment applies.
+   * Calendar-based (not a fixed day count) so a leap year never shifts the
+   * threshold: the comparison is `acquiredAt + N months` in UTC.
+   */
+  longTermThresholdMonths: number
+  /**
+   * Whether holding *exactly* N months counts as long-term.
+   * `true` = "N months or more" (AU); `false` = "more than N months" (US/DE).
+   */
+  longTermThresholdInclusive: boolean
   /**
    * What long-term treatment means for this jurisdiction. FIFO/LIFO/etc.
    * still decide *which* lot was sold; this only decides how a profile

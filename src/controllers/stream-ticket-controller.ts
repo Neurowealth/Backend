@@ -11,7 +11,12 @@ export async function issueStreamTicket(
     return
   }
 
-  const ticket = createStreamTicket(viewerUserId, viewerUserId)
+  const ticket = createStreamTicket(
+    viewerUserId,
+    viewerUserId,
+    undefined,
+    req.auth?.sessionId
+  )
 
   res.json({
     ticket,

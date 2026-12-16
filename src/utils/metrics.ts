@@ -1152,7 +1152,7 @@ export function recordAssistantToolCall(
 }
 
 export function recordAssistantFallback(
-  reason: 'model_error' | 'budget_exceeded' | 'schema_error'
+  reason: 'model_error' | 'budget_exceeded' | 'schema_error' | 'flag_disabled'
 ): void {
   assistantFallbackTotal.inc({ reason })
 }
