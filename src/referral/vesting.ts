@@ -358,10 +358,19 @@ export async function expireStaleClawbacks(
   return writtenOffCount
 }
 
+export interface ClawbackOffsetEntry {
+  clawbackId: string
+  /** Decimal string — safe to persist as JSON on the tranche row. */
+  amount: string
+}
+
 /**
  * Apply any OPEN `ReferralClawback` balance for `referrerUserId` as a
  * non-custodial offset against an upcoming referrer reward tranche.
  * Never pulls on-chain from a user wallet and never produces a negative payout.
+ *
+ * #885 — the returned `offsets` breakdown lets the caller reserve the
+ * application on the tranche row and restore it if the payout fails.
  */
 export async function applyClawbackOffsetToReward(params: {
   referrerUserId: string
@@ -374,6 +383,7 @@ export async function applyClawbackOffsetToReward(params: {
   netPayableAmount: number
   offsetAmount: number
   affectedClawbackIds: string[]
+  offsets: ClawbackOffsetEntry[]
 }> {
   const database = params.database ?? db
   const now = params.now ?? new Date()
@@ -382,6 +392,7 @@ export async function applyClawbackOffsetToReward(params: {
   let remainingReward = new Decimal(params.grossRewardAmount)
   let totalOffset = new Decimal(0)
   const affectedClawbackIds: string[] = []
+  const offsets: ClawbackOffsetEntry[] = []
 
   const openClawbacks = await database.referralClawback?.findMany?.({
     where: {
@@ -397,6 +408,7 @@ export async function applyClawbackOffsetToReward(params: {
       netPayableAmount: Number(remainingReward.toFixed(8)),
       offsetAmount: 0,
       affectedClawbackIds: [],
+      offsets: [],
     }
   }
 
@@ -441,13 +453,92 @@ export async function applyClawbackOffsetToReward(params: {
     remainingReward = remainingReward.minus(deduction)
     totalOffset = totalOffset.plus(deduction)
     affectedClawbackIds.push(cb.id)
+    offsets.push({ clawbackId: cb.id, amount: deduction.toString() })
   }
 
   return {
     netPayableAmount: Number(remainingReward.toFixed(8)),
     offsetAmount: Number(totalOffset.toFixed(8)),
     affectedClawbackIds,
+    offsets,
   }
+}
+
+/**
+ * #885 — reverse clawback offsets that were reserved for a tranche payout
+ * which failed terminally. Each entry credits `remainingAmount` back,
+ * decrements `offsetApplied`, and reopens `OFFSET_COMPLETE` rows. Returns
+ * false when any entry could not be restored (e.g. the clawback was written
+ * off in the meantime) so the caller can keep the reservation rather than
+ * risk a double application on retry.
+ */
+export async function restoreClawbackOffsets(params: {
+  offsets: ClawbackOffsetEntry[]
+  database?: any
+  now?: Date
+}): Promise<boolean> {
+  const database = params.database ?? db
+  const now = params.now ?? new Date()
+  let allRestored = true
+
+  for (const entry of params.offsets) {
+    const amount = new Decimal(entry.amount)
+    if (!amount.isFinite() || amount.lessThanOrEqualTo(0)) continue
+    try {
+      const cb = await database.referralClawback.findUnique({
+        where: { id: entry.clawbackId },
+      })
+      if (!cb) {
+        allRestored = false
+        continue
+      }
+      if (cb.status === 'WRITTEN_OFF') {
+        logger.warn(
+          '[ReferralVesting] Cannot restore offset — clawback already written off',
+          { clawbackId: entry.clawbackId, trancheOffset: entry.amount }
+        )
+        allRestored = false
+        continue
+      }
+
+      const nextRemaining = new Decimal(cb.remainingAmount ?? 0).plus(amount)
+      const nextApplied = Decimal.max(
+        new Decimal(0),
+        new Decimal(cb.offsetApplied ?? 0).minus(amount)
+      )
+      const reopen = cb.status === 'OFFSET_COMPLETE'
+
+      await database.referralClawback.update({
+        where: { id: cb.id },
+        data: {
+          remainingAmount: nextRemaining,
+          offsetApplied: nextApplied,
+          status: reopen ? 'OPEN' : cb.status,
+          resolvedAt: reopen ? null : cb.resolvedAt,
+        },
+      })
+
+      await writeAuditHash(
+        database,
+        'referral_clawbacks',
+        'REFERRAL_CLAWBACK_OFFSET_REVERSED',
+        {
+          clawbackId: cb.id,
+          restoredAmount: amount.toString(),
+          remainingClawback: nextRemaining.toString(),
+          timestamp: now.toISOString(),
+        }
+      )
+    } catch (err) {
+      allRestored = false
+      logger.error('[ReferralVesting] Failed to restore clawback offset', {
+        clawbackId: entry.clawbackId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  return allRestored
 }
 
 /**
@@ -983,18 +1074,64 @@ export async function sweepVestingTranchesAndClawbacks(
       // Balance meets threshold -> pay tranche (applying clawback offset for referrer leg)
       const recipientUserId =
         tranche.leg === 'referrer' ? ownerUserId : referredUserId
-      let payableAmount = Number(tranche.amount)
+      const grossAmount = Number(tranche.amount)
+      let payableAmount = grossAmount
+      let reservedOffsets: ClawbackOffsetEntry[] = []
 
-      if (tranche.leg === 'referrer' && payableAmount > 0) {
-        const offsetRes = await applyClawbackOffsetToReward({
-          referrerUserId: ownerUserId,
-          grossRewardAmount: payableAmount,
-          conversionId: conversion.id,
-          trancheId: tranche.id,
-          now,
-          database,
-        })
-        payableAmount = offsetRes.netPayableAmount
+      if (tranche.leg === 'referrer' && grossAmount > 0) {
+        const storedOffsets: ClawbackOffsetEntry[] = Array.isArray(
+          tranche.clawbackOffsets
+        )
+          ? (tranche.clawbackOffsets as ClawbackOffsetEntry[])
+          : []
+
+        if (storedOffsets.length > 0) {
+          // #885 — an offset was already reserved by a previous attempt whose
+          // dispatch stayed pending or failed. Reuse the reservation: the
+          // retry pays gross minus the reserved offset and clawback balances
+          // are never consumed twice for the same tranche.
+          const alreadyApplied =
+            Number(tranche.clawbackOffsetApplied ?? 0) > 0
+              ? Number(tranche.clawbackOffsetApplied)
+              : storedOffsets.reduce((acc, o) => acc + Number(o.amount), 0)
+          payableAmount = Math.max(0, grossAmount - alreadyApplied)
+          reservedOffsets = storedOffsets
+        } else {
+          // Apply clawback offsets and reserve them on the tranche row in one
+          // transaction, before dispatch. A crash between the clawback update
+          // and the reservation write cannot happen; a later retry sees the
+          // reservation and skips re-applying.
+          const reserveOffsets = async (tx: any) => {
+            const offsetRes = await applyClawbackOffsetToReward({
+              referrerUserId: ownerUserId,
+              grossRewardAmount: grossAmount,
+              conversionId: conversion.id,
+              trancheId: tranche.id,
+              now,
+              database: tx,
+            })
+            if (offsetRes.offsetAmount > 0) {
+              await tx.referralRewardTranche.update({
+                where: { id: tranche.id },
+                data: {
+                  clawbackOffsetApplied: new Decimal(offsetRes.offsetAmount),
+                  clawbackOffsets: offsetRes.offsets,
+                },
+              })
+            }
+            return offsetRes
+          }
+          const offsetRes =
+            typeof database.$transaction === 'function'
+              ? await database.$transaction(reserveOffsets)
+              : await reserveOffsets(database)
+          payableAmount = offsetRes.netPayableAmount
+          reservedOffsets = offsetRes.offsets
+          if (offsetRes.offsetAmount > 0) {
+            tranche.clawbackOffsetApplied = new Decimal(offsetRes.offsetAmount)
+            tranche.clawbackOffsets = offsetRes.offsets
+          }
+        }
       }
 
       if (payableAmount <= 0) {
@@ -1082,6 +1219,36 @@ export async function sweepVestingTranchesAndClawbacks(
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
+        // #885 — terminal dispatch failure: restore the reserved clawback
+        // offsets so the next retry re-applies them exactly once against the
+        // gross amount. If any offset cannot be restored (e.g. the clawback
+        // was written off), keep the reservation — paying net is safer than
+        // double-consuming clawback balance.
+        if (reservedOffsets.length > 0) {
+          const restored = await restoreClawbackOffsets({
+            offsets: reservedOffsets,
+            database,
+            now,
+          }).catch(() => false)
+          if (restored) {
+            await database.referralRewardTranche
+              .update({
+                where: { id: tranche.id },
+                data: {
+                  clawbackOffsetApplied: new Decimal(0),
+                  clawbackOffsets: [],
+                },
+              })
+              .catch(() => {})
+            tranche.clawbackOffsetApplied = new Decimal(0)
+            tranche.clawbackOffsets = []
+          } else {
+            logger.error(
+              '[ReferralVesting] Clawback offset restore incomplete — keeping reservation',
+              { trancheId: tranche.id, conversionId: conversion.id }
+            )
+          }
+        }
         await database.referralRewardTranche
           .update({
             where: { id: tranche.id },
