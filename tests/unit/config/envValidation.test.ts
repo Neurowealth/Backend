@@ -11,6 +11,8 @@
  * startup pass in one Jest process.
  */
 
+import { ConfigError } from '../../../src/config/env'
+
 type EnvModule = typeof import('../../../src/config/env')
 
 function loadConfigWith(
@@ -108,3 +110,160 @@ describe('config startup validation (#789)', () => {
     )
   })
 })
+
+describe('env config error codes and logging (#789)', () => {
+  it('throws ConfigError with machine-readable code on validation failure', () => {
+    expect(() => {
+      loadConfigWith({ STELLAR_NETWORK: 'invalid-network' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_INVALID_STELLAR_NETWORK'
+      )
+    })
+  })
+
+  it('includes machine-readable code for missing STELLAR_AGENT_SECRET_KEY', () => {
+    expect(() => {
+      loadConfigWith({
+        STELLAR_AGENT_SECRET_KEY: '',
+        SECRET_BACKEND: undefined,
+      })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_MISSING_STELLAR_AGENT_SECRET_KEY]')
+      )
+    })
+  })
+
+  it('includes machine-readable code for invalid WALLET_ENCRYPTION_KEY format', () => {
+    expect(() => {
+      loadConfigWith({ WALLET_ENCRYPTION_KEY: 'not-hex' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_INVALID_WALLET_ENCRYPTION_KEY]')
+      )
+    })
+  })
+
+  it('includes machine-readable code for weak JWT_SEED', () => {
+    expect(() => {
+      loadConfigWith({ JWT_SEED: 'short' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_WEAK_JWT_SEED]')
+      )
+    })
+  })
+
+  it('includes machine-readable code for invalid ANTHROPIC_API_KEY prefix', () => {
+    expect(() => {
+      loadConfigWith({ ANTHROPIC_API_KEY: 'invalid-prefix' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_INVALID_ANTHROPIC_API_KEY]')
+      )
+    })
+  })
+
+  it('includes machine-readable code for weak TWILIO_AUTH_TOKEN', () => {
+    expect(() => {
+      loadConfigWith({ TWILIO_AUTH_TOKEN: 'short' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_WEAK_TWILIO_AUTH_TOKEN]')
+      )
+    })
+  })
+
+  it('includes machine-readable code for invalid DATABASE_URL', () => {
+    expect(() => {
+      loadConfigWith({ DATABASE_URL: 'mysql://localhost' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_INVALID_DATABASE_URL]')
+      )
+    })
+  })
+
+  it('includes machine-readable code for invalid VAULT_CONTRACT_ID', () => {
+    expect(() => {
+      loadConfigWith({ VAULT_CONTRACT_ID: 'invalid-contract-id' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_INVALID_VAULT_CONTRACT_ID]')
+      )
+    })
+  })
+
+  it('includes machine-readable code for invalid USDC_TOKEN_ADDRESS', () => {
+    expect(() => {
+      loadConfigWith({ USDC_TOKEN_ADDRESS: 'invalid-token-address' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_INVALID_USDC_TOKEN_ADDRESS]')
+      )
+    })
+  })
+
+  it('includes machine-readable code for invalid NODE_ENV', () => {
+    expect(() => {
+      loadConfigWith({ NODE_ENV: 'invalid-env' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_INVALID_NODE_ENV]')
+      )
+    })
+  })
+
+  it('includes machine-readable code for invalid STELLAR_RPC_URL', () => {
+    expect(() => {
+      loadConfigWith({ STELLAR_RPC_URL: 'http://insecure-url' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_VALIDATION_FAILED' &&
+        error.message.includes('[ENV_INVALID_STELLAR_RPC_URL]')
+      )
+    })
+  })
+
+  it('throws ConfigError with code for invalid STELLAR_AGENT_SECRET_KEY format', () => {
+    expect(() => {
+      loadConfigWith({ STELLAR_AGENT_SECRET_KEY: 'invalid-not-s-prefix' })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_INVALID_STELLAR_KEY_FORMAT'
+      )
+    })
+  })
+
+  it('throws ConfigError with code for invalid STELLAR_AGENT_SECRET_KEY length', () => {
+    expect(() => {
+      loadConfigWith({ STELLAR_AGENT_SECRET_KEY: 'S' + 'A'.repeat(50) })
+    }).toThrow((error: any) => {
+      return (
+        error instanceof ConfigError &&
+        error.code === 'ENV_INVALID_STELLAR_KEY_LENGTH'
+      )
+    })
+  })
