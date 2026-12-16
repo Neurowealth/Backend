@@ -85,10 +85,26 @@ export function clearAllPendingToolConfirmations(): void {
  */
 const executedCallIds = new Map<string, number>()
 
+export function sweepExpiredExecutedCallIds(now: number = Date.now()): number {
+  let removed = 0
+  for (const [id, expiresAt] of executedCallIds.entries()) {
+    if (now >= expiresAt) {
+      executedCallIds.delete(id)
+      removed += 1
+    }
+  }
+  return removed
+}
+
+export function getExecutedCallIdsSizeForTests(): number {
+  return executedCallIds.size
+}
+
 export function markCallExecuted(
   callId: string,
   now: number = Date.now()
 ): void {
+  sweepExpiredExecutedCallIds(now)
   executedCallIds.set(callId, now + CONFIRMATION_TTL_MS)
 }
 

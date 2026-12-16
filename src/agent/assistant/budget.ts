@@ -20,6 +20,22 @@ interface WindowCounter {
 const perUserCounters = new Map<string, WindowCounter>()
 let globalCounter: WindowCounter = { tokens: 0, windowStartedAt: Date.now() }
 
+export function sweepExpiredPerUserCounters(now: number = Date.now()): number {
+  const windowMs = config.assistant.perUserBudgetWindowMs
+  let removed = 0
+  for (const [userId, counter] of perUserCounters.entries()) {
+    if (now - counter.windowStartedAt >= windowMs) {
+      perUserCounters.delete(userId)
+      removed += 1
+    }
+  }
+  return removed
+}
+
+export function getPerUserCountersSizeForTests(): number {
+  return perUserCounters.size
+}
+
 function rollWindow(
   counter: WindowCounter,
   windowMs: number,
@@ -75,6 +91,7 @@ export function checkBudget(
 /** Record actual token spend after a model call completes. */
 export function recordSpend(userId: string, tokens: number): void {
   const now = Date.now()
+  sweepExpiredPerUserCounters(now)
 
   globalCounter = rollWindow(
     globalCounter,
