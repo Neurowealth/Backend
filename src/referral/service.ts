@@ -31,6 +31,7 @@ import { getWalletByUserId } from '../stellar/wallet'
 import { enqueueOutboxOp } from '../outbox/service'
 import { dispatchOne } from '../outbox/dispatcher'
 import { deriveIdempotencyKey } from '../outbox/idempotency'
+import { priceForAsset } from '../tax/pricing'
 import {
   buildVestingTrancheSchedule,
   sweepVestingTranchesAndClawbacks,
@@ -553,6 +554,45 @@ async function createVestingTranchesForConversion(
 }
 
 /**
+ * Value a deposit in units of the referral reward asset (#923).
+ *
+ * Same-asset deposits are taken at face value. Otherwise both assets are
+ * priced in USD via `priceForAsset`; when either side has no price the
+ * deposit cannot be valued and `null` is returned, which callers must treat
+ * as below the activation threshold (fail closed).
+ */
+export function depositValueInRewardAsset(
+  depositAmount: Decimal | string | number,
+  assetSymbol: string | null | undefined,
+  rewardAsset: string = config.referral.rewardAsset
+): Decimal | null {
+  let amount: Decimal
+  try {
+    amount = new Decimal(depositAmount)
+  } catch {
+    return null
+  }
+  if (!amount.isFinite() || amount.isNegative()) return null
+
+  const deposit = (assetSymbol ?? '').trim().toUpperCase()
+  const reward = rewardAsset.trim().toUpperCase()
+  if (!deposit) return null
+  if (deposit === reward) return amount
+
+  const depositPrice = priceForAsset(deposit).price
+  const rewardPrice = priceForAsset(reward).price
+  if (
+    !depositPrice ||
+    !rewardPrice ||
+    !depositPrice.greaterThan(0) ||
+    !rewardPrice.greaterThan(0)
+  ) {
+    return null
+  }
+  return amount.mul(depositPrice).div(rewardPrice)
+}
+
+/**
  * Called from the confirmed-deposit path (handleDepositEvent) INSIDE the deposit
  * DB transaction. If the depositing user has a PENDING conversion and this
  * confirmed deposit crosses the activation threshold on its own (single-deposit
@@ -567,13 +607,21 @@ async function createVestingTranchesForConversion(
  * Must never throw for referral reasons: a referral bookkeeping problem must not
  * roll back the deposit itself. Any error is logged and swallowed.
  *
+ * The activation threshold (REFERRAL_MIN_ACTIVATION_DEPOSIT) is denominated in
+ * the reward asset (REFERRAL_REWARD_ASSET). A deposit in another asset is
+ * converted into the reward asset via USD prices first, and a deposit in an
+ * asset with no price is treated as below the threshold (#923) — otherwise a
+ * 10 XLM deposit would unlock the same USDC rewards as a 10 USDC one.
+ *
  * @param transactionId  the confirmed deposit Transaction.id
- * @param depositAmount  the deposit amount (asset units)
+ * @param depositAmount  the deposit amount (units of `assetSymbol`)
+ * @param assetSymbol    the deposited asset's symbol (e.g. "USDC", "XLM")
  */
 export async function checkAndActivateOnDeposit(
   referredUserId: string,
   transactionId: string,
   depositAmount: Decimal | string | number,
+  assetSymbol: string,
   database: Db = db
 ): Promise<void> {
   try {
@@ -583,12 +631,24 @@ export async function checkAndActivateOnDeposit(
     })
     if (!conversion || conversion.status !== ReferralStatus.PENDING) return
 
-    const amount = new Decimal(depositAmount)
     const threshold = new Decimal(config.referral.minActivationDeposit)
+    const valueInRewardAsset = depositValueInRewardAsset(
+      depositAmount,
+      assetSymbol
+    )
 
     // Single-deposit policy: one confirmed deposit must cross the threshold on
-    // its own. Documented in docs/REFERRAL_PROGRAM.md.
-    if (amount.lessThan(threshold)) return
+    // its own, measured in the reward asset. An unpriced asset never counts
+    // (#923). Documented in docs/REFERRAL_PROGRAM.md.
+    if (valueInRewardAsset === null || valueInRewardAsset.lessThan(threshold)) {
+      if (valueInRewardAsset === null) {
+        logger.info(
+          '[Referral] Deposit asset has no price — not counted toward activation',
+          { referredUserId, transactionId, assetSymbol }
+        )
+      }
+      return
+    }
 
     const risk = await evaluateReferralFraudRisk(
       conversion.referralCode.ownerUserId,
@@ -655,7 +715,9 @@ export async function checkAndActivateOnDeposit(
       conversionId: conversion.id,
       referredUserId,
       transactionId,
-      amount: amount.toString(),
+      amount: new Decimal(depositAmount).toString(),
+      assetSymbol,
+      valueInRewardAsset: valueInRewardAsset.toString(),
     })
   } catch (err) {
     // Never let referral bookkeeping roll back the deposit.

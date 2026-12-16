@@ -411,3 +411,85 @@ describe('Fiat Limits, Velocity & KYC-Tier Enforcement Integration (#362)', () =
     expect(tier2.perTxnMax).toBe(15000)
   })
 })
+
+// #914 — offRampOverrides must be validated before it is stored.
+describe('PUT /api/v1/admin/fiat/limit-policies offRampOverrides validation (#914)', () => {
+  const basePolicy = {
+    tier: 'TIER_2',
+    perTxnMax: 15000,
+    dailyMax: 30000,
+    monthlyMax: 120000,
+    maxTxnsPerHour: 6,
+    maxTxnsPerDay: 25,
+    currency: 'USD',
+  }
+
+  it('rejects a non-numeric override with 400 and stores nothing', async () => {
+    const res = await request(app)
+      .put('/api/v1/admin/fiat/limit-policies')
+      .send({ ...basePolicy, offRampOverrides: { perTxnMax: 'abc' } })
+
+    expect(res.status).toBe(400)
+    expect(res.body.success).toBe(false)
+    expect(res.body.error).toContain('offRampOverrides')
+    expect(limitPolicies.has('TIER_2')).toBe(false)
+    expect(
+      adminAuditLogs.some(
+        (a) =>
+          a.action === 'UPDATE_FIAT_LIMIT_POLICIES' && a.result === 'success'
+      )
+    ).toBe(false)
+  })
+
+  it.each([
+    [{ perTxnMax: 'none', dailyMax: -1 }],
+    [{ dailyMax: -1 }],
+    [{ perTxnMax: 100, unknownKey: 5 }],
+    ['not-an-object'],
+    [{ perTxnMax: 40000 }], // effective perTxnMax > dailyMax (30000)
+    [{ dailyMax: 200000 }], // effective dailyMax > monthlyMax (120000)
+  ])('rejects invalid override %j with 400', async (overrides) => {
+    const res = await request(app)
+      .put('/api/v1/admin/fiat/limit-policies')
+      .send({ ...basePolicy, offRampOverrides: overrides })
+
+    expect(res.status).toBe(400)
+    expect(limitPolicies.has('TIER_2')).toBe(false)
+  })
+
+  it('rejects base limits that violate perTxnMax <= dailyMax <= monthlyMax', async () => {
+    const res = await request(app)
+      .put('/api/v1/admin/fiat/limit-policies')
+      .send({ ...basePolicy, perTxnMax: 50000 })
+
+    expect(res.status).toBe(400)
+    expect(res.body.error).toContain('perTxnMax')
+  })
+
+  it('stores a valid override that lowers the effective OFF_RAMP limit', async () => {
+    const res = await request(app)
+      .put('/api/v1/admin/fiat/limit-policies')
+      .send({
+        ...basePolicy,
+        offRampOverrides: { perTxnMax: 5000, dailyMax: 10000 },
+      })
+
+    expect(res.status).toBe(200)
+    expect(res.body.data.policies[0].offRampOverrides).toEqual({
+      perTxnMax: 5000,
+      dailyMax: 10000,
+    })
+
+    const { resolveEffectivePolicy } = jest.requireActual(
+      '../../src/fiat/limits'
+    )
+    const effective = resolveEffectivePolicy(
+      'TIER_2',
+      'OFF_RAMP',
+      res.body.data.policies[0]
+    )
+    expect(effective.perTxnMax).toBe(5000)
+    expect(effective.dailyMax).toBe(10000)
+    expect(effective.monthlyMax).toBe(120000)
+  })
+})

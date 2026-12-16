@@ -42,6 +42,28 @@ export interface AccountingExportResult {
   statusCode?: number
 }
 
+const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
+const ONE_DAY_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Build the `createdAt` upper bound for the export (#924).
+ *
+ * A date-only `to` (e.g. `2025-12-31`) parses as midnight UTC, so `lte` would
+ * drop every transaction after 00:00 on the last day while the filename still
+ * claims the period runs through that day. For a date-only value the bound is
+ * `lt` the start of the next UTC day, so the whole day is included. A value
+ * with a time part keeps its exact `lte` semantics.
+ */
+function buildUpperBound(
+  to: string | undefined,
+  toDate: Date
+): { lt: Date } | { lte: Date } {
+  if (to !== undefined && DATE_ONLY_PATTERN.test(to.trim())) {
+    return { lt: new Date(toDate.getTime() + ONE_DAY_MS) }
+  }
+  return { lte: toDate }
+}
+
 function periodLabel(fromDate: Date, toDate: Date): string {
   return `${fromDate.toISOString().split('T')[0]}-${
     toDate.toISOString().split('T')[0]
@@ -58,7 +80,13 @@ export async function exportAccountingData(
     const fromDate = parsed.from ? new Date(parsed.from) : new Date(0)
     const toDate = parsed.to ? new Date(parsed.to) : new Date()
 
-    if (fromDate.getTime() > toDate.getTime()) {
+    const upperBound = buildUpperBound(parsed.to, toDate)
+    const rangeInvalid =
+      'lt' in upperBound
+        ? fromDate.getTime() >= upperBound.lt.getTime()
+        : fromDate.getTime() > upperBound.lte.getTime()
+
+    if (rangeInvalid) {
       return {
         success: false,
         error: 'Invalid date range: from must be before or equal to to',
@@ -71,7 +99,7 @@ export async function exportAccountingData(
         userId,
         createdAt: {
           gte: fromDate,
-          lte: toDate,
+          ...upperBound,
         },
       },
       select: {
