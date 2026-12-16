@@ -26,10 +26,11 @@ export type WhatsAppUser = {
   verified: boolean // True once the user has completed OTP verification
   walletAddress: string // Public key of the user's custodial Stellar wallet
   balance: number // In-memory balance tracked for this user
-  // Pending OTP, present only between generateOtp() and a successful/expired verifyOtp()
+  // Pending OTP, present only between generateOtp() and a successful/expired/invalidated verifyOtp()
   otp?: {
     code: string
     expiresAt: number // Unix timestamp in milliseconds
+    attempts: number // Number of failed verification attempts for this OTP
   }
 }
 
@@ -48,11 +49,22 @@ const userStore = new Map<string, WhatsAppUser>()
 
 // How long an OTP stays valid after it is generated
 export const WHATSAPP_OTP_TTL_MS = 1000 * 60 * 5 // 5 minutes
+export const WHATSAPP_OTP_MAX_ATTEMPTS = 5
+export const WHATSAPP_OTP_LOCKOUT_BASE_MS = 1000 * 30 // 30 seconds initial backoff
+export const WHATSAPP_OTP_LOCKOUT_MAX_MS = 1000 * 60 * 15 // 15 minutes max backoff
 const OTP_SWEEP_INTERVAL_MS = 60 * 1000
 
 const USER_REDIS_PREFIX = 'whatsapp:user:'
 const OTP_REDIS_PREFIX = 'whatsapp:otp:'
+const OTP_BACKOFF_REDIS_PREFIX = 'whatsapp:otp-backoff:'
 const USER_LOCK_PREFIX = 'whatsapp:user-lock:'
+
+type OtpBackoffState = {
+  consecutiveLockouts: number
+  lockedUntil: number
+}
+
+const otpBackoffStore = new Map<string, OtpBackoffState>()
 
 const pendingCreations = new Map<string, Promise<WhatsAppUser>>()
 
@@ -70,6 +82,19 @@ if expiresAt < tonumber(ARGV[1]) then
   return -1
 end
 if record.code ~= ARGV[2] then
+  local maxAttempts = tonumber(ARGV[3]) or 5
+  local attempts = (tonumber(record.attempts) or 0) + 1
+  if attempts >= maxAttempts then
+    redis.call('DEL', KEYS[1])
+    return -2
+  end
+  record.attempts = attempts
+  local ttl = redis.call('PTTL', KEYS[1])
+  if ttl and ttl > 0 then
+    redis.call('SET', KEYS[1], cjson.encode(record), 'PX', ttl)
+  else
+    redis.call('SET', KEYS[1], cjson.encode(record))
+  end
   return 0
 end
 redis.call('DEL', KEYS[1])
@@ -82,6 +107,85 @@ function redisUserKey(phone: string): string {
 
 function redisOtpKey(phone: string): string {
   return `${OTP_REDIS_PREFIX}${phone}`
+}
+
+function redisOtpBackoffKey(phone: string): string {
+  return `${OTP_BACKOFF_REDIS_PREFIX}${phone}`
+}
+
+async function loadOtpBackoff(
+  normalizedPhone: string
+): Promise<OtpBackoffState | null> {
+  const local = otpBackoffStore.get(normalizedPhone) ?? null
+  const redis = getRedisClient()
+  if (!redis) return local
+
+  try {
+    const remote = await getSharedJson<OtpBackoffState>(
+      redis,
+      redisOtpBackoffKey(normalizedPhone)
+    )
+    if (remote) {
+      otpBackoffStore.set(normalizedPhone, remote)
+      return remote
+    }
+    return local
+  } catch (error) {
+    logger.warn('[WhatsApp] Failed to load OTP backoff from shared state', {
+      phone: normalizedPhone,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return local
+  }
+}
+
+async function recordOtpLockout(
+  normalizedPhone: string,
+  now: number
+): Promise<void> {
+  const prev = await loadOtpBackoff(normalizedPhone)
+  const consecutiveLockouts = (prev?.consecutiveLockouts ?? 0) + 1
+  const delayMs = Math.min(
+    WHATSAPP_OTP_LOCKOUT_BASE_MS * Math.pow(2, consecutiveLockouts - 1),
+    WHATSAPP_OTP_LOCKOUT_MAX_MS
+  )
+  const nextState: OtpBackoffState = {
+    consecutiveLockouts,
+    lockedUntil: now + delayMs,
+  }
+  otpBackoffStore.set(normalizedPhone, nextState)
+
+  const redis = getRedisClient()
+  if (!redis) return
+
+  try {
+    await setSharedJson(
+      redis,
+      redisOtpBackoffKey(normalizedPhone),
+      nextState,
+      WHATSAPP_OTP_LOCKOUT_MAX_MS
+    )
+  } catch (error) {
+    logger.warn('[WhatsApp] Failed to persist OTP backoff to shared state', {
+      phone: normalizedPhone,
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
+async function clearOtpBackoff(normalizedPhone: string): Promise<void> {
+  otpBackoffStore.delete(normalizedPhone)
+  const redis = getRedisClient()
+  if (!redis) return
+
+  try {
+    await redis.del(redisOtpBackoffKey(normalizedPhone))
+  } catch (error) {
+    logger.warn('[WhatsApp] Failed to clear OTP backoff from shared state', {
+      phone: normalizedPhone,
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
 }
 
 function serializeUser(user: WhatsAppUser): Omit<WhatsAppUser, 'otp'> {
@@ -139,6 +243,11 @@ export function cleanupExpiredWhatsAppOtps(now: number = Date.now()): number {
       delete user.otp
       userStore.set(phone, user)
       removed++
+    }
+  }
+  for (const [phone, backoff] of otpBackoffStore) {
+    if (backoff.lockedUntil + WHATSAPP_OTP_LOCKOUT_MAX_MS <= now) {
+      otpBackoffStore.delete(phone)
     }
   }
   return removed
@@ -255,7 +364,7 @@ export async function generateOtp(phone: string): Promise<string> {
   // Random integer in the range 100000-999999, so it is always exactly 6 digits
   const code = randomInt(100000, 1000000).toString()
   const expiresAt = Date.now() + WHATSAPP_OTP_TTL_MS
-  user.otp = { code, expiresAt }
+  user.otp = { code, expiresAt, attempts: 0 }
   userStore.set(user.phone, user)
 
   const redis = getRedisClient()
@@ -264,7 +373,7 @@ export async function generateOtp(phone: string): Promise<string> {
       await setSharedJson(
         redis,
         redisOtpKey(normalized),
-        { code, expiresAt },
+        { code, expiresAt, attempts: 0 },
         WHATSAPP_OTP_TTL_MS
       )
     } catch (error) {
@@ -280,22 +389,32 @@ export async function generateOtp(phone: string): Promise<string> {
 
 /**
  * Check a submitted OTP against the stored one.
- * Returns true (and marks the user verified) only if the code matches and has not expired.
- * The OTP is cleared on success and on expiry, but not on a wrong guess.
+ * Returns true (and marks the user verified) only if the code matches, has not expired,
+ * and the phone is not in a lockout/backoff window.
+ * Failed attempts increment a counter and invalidate the OTP once WHATSAPP_OTP_MAX_ATTEMPTS
+ * is reached, applying per-phone exponential backoff. All failure paths return generic false.
  */
 export async function verifyOtp(phone: string, code: string): Promise<boolean> {
   const normalized = normalizePhone(phone)
+  const now = Date.now()
+
+  // Enforce per-phone lockout/backoff window before checking any code
+  const backoff = await loadOtpBackoff(normalized)
+  if (backoff && now < backoff.lockedUntil) {
+    return false
+  }
+
   const redis = getRedisClient()
 
   if (redis) {
     try {
-      // Lua script compares and consumes the OTP atomically so concurrent
-      // verification attempts across pods cannot both succeed.
+      // Lua script compares, tracks attempts, and consumes the OTP atomically so
+      // concurrent verification attempts across pods cannot bypass attempt limits.
       const result = await evalSharedScript<number>(
         redis,
         VERIFY_OTP_SCRIPT,
         [redisOtpKey(normalized)],
-        [Date.now(), code]
+        [now, code, WHATSAPP_OTP_MAX_ATTEMPTS]
       )
 
       if (result === 1) {
@@ -306,8 +425,19 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
         if (!user) return false
         user.verified = true
         delete user.otp
+        await clearOtpBackoff(normalized)
         await persistWhatsAppUser(user)
         return true
+      }
+
+      if (result === -2) {
+        const local = userStore.get(normalized)
+        if (local?.otp) {
+          delete local.otp
+          userStore.set(normalized, local)
+        }
+        await recordOtpLockout(normalized, now)
+        return false
       }
 
       if (result === -1) {
@@ -333,22 +463,30 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
   }
 
   // Expired: discard the OTP so it cannot be reused, and reject
-  const now = Date.now()
   if (now > user.otp.expiresAt) {
     delete user.otp
     userStore.set(user.phone, user)
     return false
   }
 
-  // Wrong code: reject but leave the OTP in place so the user can retry
+  // Wrong code: increment attempts; invalidate and apply per-phone backoff once threshold is hit
   if (user.otp.code !== code) {
+    user.otp.attempts = (user.otp.attempts ?? 0) + 1
+    if (user.otp.attempts >= WHATSAPP_OTP_MAX_ATTEMPTS) {
+      delete user.otp
+      userStore.set(user.phone, user)
+      await recordOtpLockout(normalized, now)
+    } else {
+      userStore.set(user.phone, user)
+    }
     return false
   }
 
-  // Correct and in time: mark verified and consume the OTP (single use)
+  // Correct and in time: mark verified, consume the OTP (single use), and clear backoff
   user.verified = true
   delete user.otp
   userStore.set(user.phone, user)
+  await clearOtpBackoff(normalized)
   if (redis) {
     void persistWhatsAppUser(user)
   }
@@ -584,6 +722,7 @@ export function getUserForTests(phone: string): WhatsAppUser | null {
  */
 export function clearUsersForTests(): void {
   userStore.clear()
+  otpBackoffStore.clear()
   pendingCreations.clear()
 }
 
