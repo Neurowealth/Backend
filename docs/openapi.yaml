@@ -54,6 +54,8 @@ tags:
     description: Reconciled accounting exports for QBO and Xero (#669)
   - name: Net Worth
     description: Owner-private net worth and read-only external Stellar wallet links (#540)
+  - name: Notifications
+    description: Push device registration and notification channel preferences (#547, #762)
 
 # ─── Reusable components ──────────────────────────────────────────────────────
 components:
@@ -5492,3 +5494,310 @@ paths:
           description: Missing reviewNote or invalid tier
         '401':
           description: Admin authentication required
+  /admin/impersonation:
+    post:
+      tags:
+        - Admin
+      operationId: adminStartImpersonation
+      summary: Start a read-only audited admin impersonation session (#548, #762)
+      security:
+        - adminAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetUserId]
+              properties:
+                targetUserId:
+                  type: string
+                reason:
+                  type: string
+      responses:
+        '200':
+          description: Impersonation session started
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  token:
+                    type: string
+                  sessionId:
+                    type: string
+        '400':
+          description: Missing targetUserId or invalid request
+        '401':
+          description: Admin authentication required
+        '403':
+          description: Insufficient admin scope (requires admin:impersonate)
+        '404':
+          description: Target user not found
+    delete:
+      tags:
+        - Admin
+      operationId: adminEndImpersonation
+      summary: End an active admin impersonation session by body or query sessionId (#548, #762)
+      security:
+        - adminAuth: []
+      parameters:
+        - name: sessionId
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sessionId:
+                  type: string
+      responses:
+        '200':
+          description: Impersonation session revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  status:
+                    type: string
+                    example: revoked
+        '400':
+          description: Missing or invalid sessionId
+        '401':
+          description: Admin authentication required
+        '403':
+          description: Insufficient admin scope (requires admin:impersonate)
+  /admin/impersonation/{sessionId}:
+    delete:
+      tags:
+        - Admin
+      operationId: adminEndImpersonationById
+      summary: End an active admin impersonation session by path sessionId (#548, #762)
+      security:
+        - adminAuth: []
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Impersonation session revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  status:
+                    type: string
+                    example: revoked
+        '400':
+          description: Invalid sessionId or failed to revoke session
+        '401':
+          description: Admin authentication required
+        '403':
+          description: Insufficient admin scope (requires admin:impersonate)
+  /notifications/push/devices:
+    post:
+      tags:
+        - Notifications
+      operationId: registerPushDevice
+      summary: Register a push notification device token (#547, #762)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, platform]
+              properties:
+                token:
+                  type: string
+                platform:
+                  type: string
+                  enum: [ios, android, web]
+                deviceName:
+                  type: string
+      responses:
+        '200':
+          description: Push device token registered
+        '400':
+          description: Invalid push device payload
+        '401':
+          description: Authentication required
+        '403':
+          description: Impersonation sessions cannot register push devices
+    delete:
+      tags:
+        - Notifications
+      operationId: deregisterPushDevice
+      summary: Deregister a push notification device token via body or query (#547, #762)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: token
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: Push device token deregistered
+        '400':
+          description: Device token required or invalid
+        '401':
+          description: Authentication required
+        '403':
+          description: Impersonation sessions cannot deregister push devices
+        '404':
+          description: Device token not found
+  /notifications/push/devices/{token}:
+    delete:
+      tags:
+        - Notifications
+      operationId: deregisterPushDeviceByToken
+      summary: Deregister a push notification device token by path parameter (#547, #762)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Push device token deregistered
+        '400':
+          description: Invalid device token
+        '401':
+          description: Authentication required
+        '403':
+          description: Impersonation sessions cannot deregister push devices
+        '404':
+          description: Device token not found
+  /portfolio/accounting-export:
+    get:
+      tags:
+        - Portfolio
+        - Accounting
+      operationId: exportPortfolioAccountingData
+      summary: Download a reconciled QuickBooks Online or Xero CSV export from portfolio (#549, #762)
+      description: |
+        Accounting export download mounted under the portfolio router and gated
+        by the portfolio:read API key scope. Returns the file only when parsed
+        totals match the ledger for the requested period.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: format
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [qbo, xero-csv]
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Reconciled CSV attachment
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: private, no-store, max-age=0
+            X-Export-Row-Count:
+              schema:
+                type: integer
+            X-Export-Checksum:
+              schema:
+                type: string
+            X-Export-Reconciled:
+              schema:
+                type: string
+                example: 'true'
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid format or date range
+        '401':
+          description: Authentication required
+        '403':
+          description: Insufficient API key scope (requires portfolio:read)
+        '422':
+          description: Reconciliation mismatch against ledger totals
+  /sessions/challenge:
+    post:
+      tags:
+        - Auth
+      operationId: issueSessionStepUpChallenge
+      summary: Issue a purpose-bound step-up wallet signature challenge (#761)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                stellarPubKey:
+                  type: string
+                purpose:
+                  type: string
+                  default: step-up
+      responses:
+        '200':
+          description: Step-up challenge nonce issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nonce:
+                    type: string
+                  expiresAt:
+                    type: string
+                    format: date-time
+                  purpose:
+                    type: string
+        '400':
+          description: Missing stellarPubKey or invalid challenge request
+        '401':
+          description: Authentication required
