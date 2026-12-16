@@ -188,7 +188,7 @@ describe('checkAndActivateOnDeposit', () => {
     })
     mockDb.referralConversion.update.mockResolvedValue({})
 
-    await checkAndActivateOnDeposit('referred-1', 'tx-1', '25')
+    await checkAndActivateOnDeposit('referred-1', 'tx-1', '25', 'USDC')
 
     const updateArg = mockDb.referralConversion.update.mock.calls[0][0]
     expect(updateArg.data.status).toBe('ACTIVATED')
@@ -201,13 +201,13 @@ describe('checkAndActivateOnDeposit', () => {
       id: 'conv-1',
       status: 'PENDING',
     })
-    await checkAndActivateOnDeposit('referred-1', 'tx-1', '5')
+    await checkAndActivateOnDeposit('referred-1', 'tx-1', '5', 'USDC')
     expect(mockDb.referralConversion.update).not.toHaveBeenCalled()
   })
 
   it('does nothing when there is no conversion for the depositor', async () => {
     mockDb.referralConversion.findUnique.mockResolvedValue(null)
-    await checkAndActivateOnDeposit('referred-1', 'tx-1', '100')
+    await checkAndActivateOnDeposit('referred-1', 'tx-1', '100', 'USDC')
     expect(mockDb.referralConversion.update).not.toHaveBeenCalled()
   })
 
@@ -217,15 +217,44 @@ describe('checkAndActivateOnDeposit', () => {
       status: 'ACTIVATED',
       referralCode: { ownerUserId: 'owner-1' },
     })
-    await checkAndActivateOnDeposit('referred-1', 'tx-2', '100')
+    await checkAndActivateOnDeposit('referred-1', 'tx-2', '100', 'USDC')
     expect(mockDb.referralConversion.update).not.toHaveBeenCalled()
   })
 
   it('never throws — a referral error must not roll back the deposit', async () => {
     mockDb.referralConversion.findUnique.mockRejectedValue(new Error('db down'))
     await expect(
-      checkAndActivateOnDeposit('referred-1', 'tx-1', '100')
+      checkAndActivateOnDeposit('referred-1', 'tx-1', '100', 'USDC')
     ).resolves.toBeUndefined()
+  })
+
+  // #923 — the threshold is denominated in the reward asset (USDC), so a
+  // deposit in an unpriced asset such as XLM must not activate rewards.
+  it('leaves the conversion PENDING for a 10 XLM deposit (unpriced asset)', async () => {
+    mockDb.referralConversion.findUnique.mockResolvedValue({
+      id: 'conv-1',
+      status: 'PENDING',
+      referralCode: { ownerUserId: 'owner-1' },
+    })
+    mockDb.referralConversion.update.mockResolvedValue({})
+
+    await checkAndActivateOnDeposit('referred-1', 'tx-1', '10', 'XLM')
+
+    expect(mockDb.referralConversion.update).not.toHaveBeenCalled()
+  })
+
+  it('activates the conversion for a 10 USDC deposit', async () => {
+    mockDb.referralConversion.findUnique.mockResolvedValue({
+      id: 'conv-1',
+      status: 'PENDING',
+      referralCode: { ownerUserId: 'owner-1' },
+    })
+    mockDb.referralConversion.update.mockResolvedValue({})
+
+    await checkAndActivateOnDeposit('referred-1', 'tx-1', '10', 'USDC')
+
+    const updateArg = mockDb.referralConversion.update.mock.calls[0][0]
+    expect(updateArg.data.status).toBe('ACTIVATED')
   })
 
   it('uses the provided transaction client', async () => {
@@ -240,7 +269,13 @@ describe('checkAndActivateOnDeposit', () => {
       },
       session: { findMany: jest.fn().mockResolvedValue([]) },
     } as any
-    await checkAndActivateOnDeposit('referred-1', 'tx-1', '25', txClient)
+    await checkAndActivateOnDeposit(
+      'referred-1',
+      'tx-1',
+      '25',
+      'USDC',
+      txClient
+    )
     expect(txClient.referralConversion.update).toHaveBeenCalled()
     expect(mockDb.referralConversion.update).not.toHaveBeenCalled()
   })
@@ -366,7 +401,7 @@ describe('checkAndActivateOnDeposit — fraud flag path', () => {
       ]) // referred
 
     await expect(
-      checkAndActivateOnDeposit('referred-1', 'tx-1', '25')
+      checkAndActivateOnDeposit('referred-1', 'tx-1', '25', 'USDC')
     ).resolves.toBeUndefined()
 
     const updateArg = mockDb.referralConversion.update.mock.calls[0][0]
@@ -389,7 +424,7 @@ describe('checkAndActivateOnDeposit — fraud flag path', () => {
     mockDb.referralConversion.update.mockResolvedValue({})
     // Default beforeEach mock already returns [] for both session lookups.
 
-    await checkAndActivateOnDeposit('referred-1', 'tx-1', '25')
+    await checkAndActivateOnDeposit('referred-1', 'tx-1', '25', 'USDC')
 
     const updateArg = mockDb.referralConversion.update.mock.calls[0][0]
     expect(updateArg.data.status).toBe('ACTIVATED')
