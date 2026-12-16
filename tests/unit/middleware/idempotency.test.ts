@@ -217,6 +217,51 @@ describe('Idempotency middleware (#375, #483)', () => {
     })
   })
 
+  it('returns 503 without an unhandled rejection when Redis fails (failClosed)', async () => {
+    const unhandled = jest.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      mockRedis.get.mockRejectedValue(new Error('redis down'))
+      mockRedis.set.mockRejectedValue(new Error('redis down'))
+
+      await idempotent({ required: true, failClosed: true })(
+        req as Request,
+        res as Response,
+        next
+      )
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(res.status).toHaveBeenCalledWith(503)
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'idempotency_store_unavailable',
+      })
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
+  it('fails open on Redis failures when failClosed is not set', async () => {
+    const unhandled = jest.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      mockRedis.get.mockRejectedValue(new Error('redis down'))
+      mockRedis.set.mockRejectedValue(new Error('redis down'))
+
+      await idempotent({ required: true })(
+        req as Request,
+        res as Response,
+        next
+      )
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(next).toHaveBeenCalled()
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
   describe('canonicalizeBody', () => {
     it('sorts keys regardless of insertion order', () => {
       const a = canonicalizeBody({ b: 2, a: 1, c: { z: 9, y: 8 } })

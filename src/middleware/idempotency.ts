@@ -127,132 +127,160 @@ export function idempotent(options: IdempotencyOptions = {}) {
     res: Response,
     next: NextFunction
   ): Promise<void> => {
-    const idempotencyKey = req.header('Idempotency-Key')?.trim()
+    try {
+      const idempotencyKey = req.header('Idempotency-Key')?.trim()
 
-    if (!idempotencyKey) {
-      if (required) {
-        res.status(400).json({ error: 'idempotency_key_required' })
+      if (!idempotencyKey) {
+        if (required) {
+          res.status(400).json({ error: 'idempotency_key_required' })
+          return
+        }
+        next()
         return
       }
-      next()
-      return
-    }
 
-    if (idempotencyKey.length > 255) {
-      res.status(400).json({ error: 'idempotency_key_too_long' })
-      return
-    }
-
-    const userId =
-      req.auth?.userId ??
-      req.userId ??
-      (res.locals?.adminAuth as { id?: string } | undefined)?.id
-    if (!userId) {
-      res.status(401).json({ error: 'Unauthorized' })
-      return
-    }
-
-    const fingerprint = computeFingerprint(req, userId)
-    const rKey = redisKey(userId, idempotencyKey)
-    const redis = getRedisClient()
-
-    let existing: IdempotencyRecord | null = null
-
-    if (redis) {
-      try {
-        const raw = await redis.get(rKey)
-        if (raw) existing = JSON.parse(raw) as IdempotencyRecord
-      } catch (err) {
-        logger.warn('[Idempotency] Redis get failed', { err })
-      }
-    }
-
-    if (!existing) {
-      existing = await getDbRecord(userId, idempotencyKey)
-    }
-
-    if (existing) {
-      if (existing.status === 'in_progress') {
-        res.status(409).json({ error: 'idempotency_request_in_flight' })
+      if (idempotencyKey.length > 255) {
+        res.status(400).json({ error: 'idempotency_key_too_long' })
         return
       }
-      if (existing.fingerprint !== fingerprint) {
-        res.status(422).json({ error: 'idempotency_key_reuse' })
+
+      const userId =
+        req.auth?.userId ??
+        req.userId ??
+        (res.locals?.adminAuth as { id?: string } | undefined)?.id
+      if (!userId) {
+        res.status(401).json({ error: 'Unauthorized' })
         return
       }
-      if (existing.statusCode !== undefined) {
-        res.setHeader('Idempotency-Replayed', 'true')
-        res.status(existing.statusCode).json(existing.responseBody)
-        return
-      }
-    }
 
-    // Acquire lock
-    let lockAcquired = false
-    if (redis) {
-      try {
-        const result = await redis.set(
-          rKey,
-          JSON.stringify({ fingerprint, status: 'in_progress' }),
-          'PX',
-          LOCK_TTL_MS,
-          'NX'
-        )
-        lockAcquired = result === 'OK'
-      } catch (err) {
-        logger.warn('[Idempotency] Redis lock failed', { err })
-      }
-    } else if (failClosed) {
-      res.status(503).json({ error: 'Idempotency store unavailable' })
-      return
-    } else {
-      lockAcquired = true
-    }
+      const fingerprint = computeFingerprint(req, userId)
+      const rKey = redisKey(userId, idempotencyKey)
+      const redis = getRedisClient()
+      let redisUnavailable = false
 
-    if (!lockAcquired && redis) {
-      const retry = await redis.get(rKey)
-      if (retry) {
-        const parsed = JSON.parse(retry) as IdempotencyRecord
-        if (
-          parsed.status === 'completed' &&
-          parsed.fingerprint === fingerprint
-        ) {
+      let existing: IdempotencyRecord | null = null
+
+      if (redis) {
+        try {
+          const raw = await redis.get(rKey)
+          if (raw) existing = JSON.parse(raw) as IdempotencyRecord
+        } catch (err) {
+          redisUnavailable = true
+          logger.warn('[Idempotency] Redis get failed', { err })
+        }
+      }
+
+      if (!existing) {
+        existing = await getDbRecord(userId, idempotencyKey)
+      }
+
+      if (existing) {
+        if (existing.status === 'in_progress') {
+          res.status(409).json({ error: 'idempotency_request_in_flight' })
+          return
+        }
+        if (existing.fingerprint !== fingerprint) {
+          res.status(422).json({ error: 'idempotency_key_reuse' })
+          return
+        }
+        if (existing.statusCode !== undefined) {
           res.setHeader('Idempotency-Replayed', 'true')
-          res.status(parsed.statusCode ?? 200).json(parsed.responseBody)
+          res.status(existing.statusCode).json(existing.responseBody)
           return
         }
       }
-      res.status(409).json({ error: 'idempotency_request_in_flight' })
-      return
-    }
 
-    const originalJson = res.json.bind(res)
-    res.json = (body: unknown) => {
-      const statusCode = res.statusCode
-      const bodyStr = JSON.stringify(body)
-      const record: IdempotencyRecord = {
-        fingerprint,
-        status: 'completed',
-        statusCode,
-        responseBody:
-          bodyStr.length <= IDEM_MAX_BODY_BYTES
-            ? body
-            : { message: 'already_processed', fetchCurrentState: true },
-        completedAt: new Date().toISOString(),
-      }
-
+      // Acquire lock
+      let lockAcquired = false
       if (redis) {
-        redis
-          .set(rKey, JSON.stringify(record), 'EX', ttlSeconds)
-          .catch((err) =>
-            logger.warn('[Idempotency] Redis store failed', { err })
+        try {
+          const result = await redis.set(
+            rKey,
+            JSON.stringify({ fingerprint, status: 'in_progress' }),
+            'PX',
+            LOCK_TTL_MS,
+            'NX'
           )
+          lockAcquired = result === 'OK'
+        } catch (err) {
+          redisUnavailable = true
+          logger.warn('[Idempotency] Redis lock failed', { err })
+        }
+      } else if (failClosed) {
+        res.status(503).json({ error: 'Idempotency store unavailable' })
+        return
+      } else {
+        lockAcquired = true
       }
-      persistDbRecord(userId, idempotencyKey, record, ttlSeconds)
 
-      return originalJson(body)
+      if (!lockAcquired && redis) {
+        let retry: string | null
+        try {
+          retry = await redis.get(rKey)
+        } catch (err) {
+          logger.warn('[Idempotency] Redis retry read failed', { err })
+          if (failClosed) {
+            res.status(503).json({ error: 'idempotency_store_unavailable' })
+            return
+          }
+          // Non-money routes fail open when the lock store is unreachable,
+          // matching the no-Redis path, rather than crashing the request.
+          next()
+          return
+        }
+
+        if (retry) {
+          const parsed = JSON.parse(retry) as IdempotencyRecord
+          if (
+            parsed.status === 'completed' &&
+            parsed.fingerprint === fingerprint
+          ) {
+            res.setHeader('Idempotency-Replayed', 'true')
+            res.status(parsed.statusCode ?? 200).json(parsed.responseBody)
+            return
+          }
+        }
+        if (failClosed && redisUnavailable) {
+          res.status(503).json({ error: 'idempotency_store_unavailable' })
+          return
+        }
+        res.status(409).json({ error: 'idempotency_request_in_flight' })
+        return
+      }
+
+      const originalJson = res.json.bind(res)
+      res.json = (body: unknown) => {
+        const statusCode = res.statusCode
+        const bodyStr = JSON.stringify(body)
+        const record: IdempotencyRecord = {
+          fingerprint,
+          status: 'completed',
+          statusCode,
+          responseBody:
+            bodyStr.length <= IDEM_MAX_BODY_BYTES
+              ? body
+              : { message: 'already_processed', fetchCurrentState: true },
+          completedAt: new Date().toISOString(),
+        }
+
+        if (redis) {
+          redis
+            .set(rKey, JSON.stringify(record), 'EX', ttlSeconds)
+            .catch((err) =>
+              logger.warn('[Idempotency] Redis store failed', { err })
+            )
+        }
+        persistDbRecord(userId, idempotencyKey, record, ttlSeconds)
+
+        return originalJson(body)
+      }
+
+      next()
+    } catch (err) {
+      logger.error('[Idempotency] Middleware error', {
+        error: err instanceof Error ? err.message : String(err),
+      })
+      next(err)
     }
-
-    next()
   }
 }
