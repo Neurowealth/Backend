@@ -27,6 +27,7 @@ import {
 } from './planner'
 import { appendConversationTurn, getConversationHistory } from './memory'
 import { checkBudget, recordSpend } from './budget'
+import { isFeatureEnabled } from '../../config/featureFlags'
 import {
   clearPendingToolConfirmation,
   getPendingToolConfirmation,
@@ -420,6 +421,25 @@ export async function handleAssistantMessage(
   const pending = getPendingToolConfirmation(req.channel, req.userId)
   if (pending) {
     return handleConfirmationReply(req)
+  }
+
+  // #907 — operators can disable autonomous tool invocation per environment
+  // (production defaults to off) without a redeploy. A confirmation reply is
+  // still honoured above: it executes an action the user already approved,
+  // not a model-proposed one. With the flag off, never reach the planner or
+  // any tool — degrade to the rule-based-command reply instead.
+  if (
+    !isFeatureEnabled('ai_assistant_tool_calling', { entityId: req.userId })
+  ) {
+    recordAssistantFallback('flag_disabled')
+    logger.info('[Assistant] Tool calling disabled by feature flag', {
+      userId: req.userId,
+      channel: req.channel,
+    })
+    return {
+      text: 'The conversational assistant is currently unavailable. Please use a specific command (e.g. "balance", "deposit 10"), or try again shortly.',
+      usedFallback: true,
+    }
   }
 
   const budgetCheck = checkBudget(req.userId, ESTIMATED_TOKENS_PER_CALL)

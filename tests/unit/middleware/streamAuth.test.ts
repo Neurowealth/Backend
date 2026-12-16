@@ -19,6 +19,16 @@ describe('streamAuth (#369)', () => {
     expect(verified?.allowedTopics).toEqual(['portfolio', 'agent'])
   })
 
+  it('carries the session id so an open SSE stream can be rechecked (#904)', () => {
+    const ticket = createStreamTicket(
+      'user_123',
+      'user_123',
+      undefined,
+      'session-123'
+    )
+    expect(verifyStreamTicket(ticket)?.sessionId).toBe('session-123')
+  })
+
   it('enforces single-use stream ticket policy (rejects replay)', () => {
     const ticket = createStreamTicket('user_456')
 

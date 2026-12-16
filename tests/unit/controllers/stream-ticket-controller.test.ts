@@ -21,14 +21,19 @@ describe('issueStreamTicket', () => {
 
   it('always issues a ticket for the authenticated user, ignoring actor query input', async () => {
     const req = {
-      auth: { userId: 'viewer-1' },
+      auth: { userId: 'viewer-1', sessionId: 'session-1' },
       query: { actor: 'victim-1' },
     } as unknown as Request
     const res = response()
 
     await issueStreamTicket(req, res)
 
-    expect(createStreamTicket).toHaveBeenCalledWith('viewer-1', 'viewer-1')
+    expect(createStreamTicket).toHaveBeenCalledWith(
+      'viewer-1',
+      'viewer-1',
+      undefined,
+      'session-1'
+    )
     expect(res.status).not.toHaveBeenCalled()
     expect(res.json).toHaveBeenCalledWith(
       expect.objectContaining({ ticket: 'signed-ticket' })

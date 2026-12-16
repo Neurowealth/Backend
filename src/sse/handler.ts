@@ -1,8 +1,10 @@
 import { Request, Response } from 'express'
+import { config } from '../config/env'
 import db from '../db'
 import { logger } from '../utils/logger'
 import { authenticateStreamRequest } from '../middleware/streamAuth'
 import { subscribeToUserStream } from '../events/hub'
+import { countSseConnectionsFor, registerSseConnection } from './registry'
 import {
   USER_EVENT_TOPICS,
   type UserEventTopic,
@@ -18,13 +20,23 @@ export async function handleSseConnection(
 ): Promise<void> {
   let closed = false
   let heartbeatInterval: NodeJS.Timeout | null = null
+  let sessionTimer: NodeJS.Timeout | null = null
   let unsubscribe: (() => void) | null = null
+  let unregister: (() => void) | null = null
 
   function cleanup() {
     closed = true
     if (heartbeatInterval) {
       clearInterval(heartbeatInterval)
       heartbeatInterval = null
+    }
+    if (sessionTimer) {
+      clearInterval(sessionTimer)
+      sessionTimer = null
+    }
+    if (unregister) {
+      unregister()
+      unregister = null
     }
     if (unsubscribe) {
       try {
@@ -34,6 +46,22 @@ export async function handleSseConnection(
       }
       unsubscribe = null
     }
+  }
+
+  /** Terminal close from revocation or failed session recheck. */
+  function closeStream(reason: string) {
+    if (closed) return
+    if (!res.destroyed && !res.writableEnded) {
+      try {
+        res.write(
+          `event: session_revoked\ndata: ${JSON.stringify({ reason })}\n\n`
+        )
+      } catch {
+        // socket may already be gone
+      }
+    }
+    cleanup()
+    if (!res.destroyed && !res.writableEnded) res.end()
   }
 
   // Attach close listener immediately before any asynchronous operation
@@ -77,6 +105,19 @@ export async function handleSseConnection(
     return
   }
 
+  const viewerUserId = auth.viewerUserId
+  const streamUserId = auth.streamUserId
+
+  // #904 — same per-user concurrency cap as the WebSocket transport. Checked
+  // before headers so an over-cap caller gets a clean 429, never a stream.
+  if (
+    countSseConnectionsFor(viewerUserId) >=
+    config.websocket.maxConnectionsPerUser
+  ) {
+    res.status(429).json({ error: 'Too many concurrent connections' })
+    return
+  }
+
   // Configure SSE HTTP headers
   res.setHeader('Content-Type', 'text/event-stream')
   res.setHeader('Cache-Control', 'no-cache, no-transform')
@@ -84,8 +125,13 @@ export async function handleSseConnection(
   res.setHeader('X-Accel-Buffering', 'no')
   res.flushHeaders()
 
-  const viewerUserId = auth.viewerUserId
-  const streamUserId = auth.streamUserId
+  // Register before any await (replay) so the cap and revocation hooks see
+  // this stream immediately.
+  unregister = registerSseConnection({
+    viewerUserId,
+    streamUserId,
+    close: closeStream,
+  })
 
   // Check Last-Event-ID or afterSeq
   const lastEventIdHeader = req.headers['last-event-id']
@@ -234,4 +280,30 @@ export async function handleSseConnection(
     }
     res.write(': keep-alive\n\n')
   }, SSE_HEARTBEAT_MS)
+
+  // Periodic session recheck (#904) — the SSE counterpart of the WS
+  // connection's recheck. A transient DB error keeps the stream alive; a
+  // definitive revocation (logout, expiry, deactivated account) ends it.
+  const recheck = auth.recheck
+  if (recheck) {
+    sessionTimer = setInterval(() => {
+      void (async () => {
+        if (closed) return
+        try {
+          const result = await recheck()
+          if (!result.ok) {
+            logger.info('[SSE] Session no longer valid — closing stream', {
+              streamUserId,
+              reason: result.message,
+            })
+            closeStream(result.message ?? 'Session revoked')
+          }
+        } catch (error) {
+          logger.warn('[SSE] Session recheck failed — keeping stream', {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+      })()
+    }, config.websocket.sessionRecheckMs)
+  }
 }

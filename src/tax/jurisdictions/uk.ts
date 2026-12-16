@@ -35,7 +35,9 @@ export const ukProfile: TaxProfile = {
   displayName: 'United Kingdom',
   taxYearFor,
   holdingPeriod: {
-    longTermThresholdDays: 0,
+    // No holding-period distinction in UK CGT; the threshold is unused.
+    longTermThresholdMonths: 0,
+    longTermThresholdInclusive: true,
     longTermEffect: { kind: 'NONE' },
   },
   lossMatching: {

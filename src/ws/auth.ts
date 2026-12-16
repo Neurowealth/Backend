@@ -103,6 +103,34 @@ export function extractActorParam(req: IncomingMessage): string | null {
   }
 }
 
+type SessionCheckResult =
+  | { ok: true; userId: string; sessionId: string }
+  | { ok: false; message: string }
+
+/**
+ * Shared live-session checks for both verification entry points below.
+ * `revokedAt` matters here: revocation sets the column rather than deleting
+ * the row, so a recheck that ignored it would never close a revoked socket or
+ * SSE stream.
+ */
+function validateSessionRecord(
+  session: {
+    id: string
+    expiresAt: Date
+    revokedAt: Date | null
+    user: { id: string; isActive: boolean }
+  } | null
+): SessionCheckResult {
+  if (!session) return { ok: false, message: 'Session not found' }
+  if (session.revokedAt) return { ok: false, message: 'Session revoked' }
+  if (session.expiresAt < new Date())
+    return { ok: false, message: 'Session expired' }
+  if (!session.user.isActive)
+    return { ok: false, message: 'User account is inactive' }
+
+  return { ok: true, userId: session.user.id, sessionId: session.id }
+}
+
 /**
  * Verify the session behind a token, exactly as requireAuth does.
  * Reused by the periodic recheck on live connections, which is why it is
@@ -110,10 +138,7 @@ export function extractActorParam(req: IncomingMessage): string | null {
  */
 export async function verifySessionToken(
   token: string
-): Promise<
-  | { ok: true; userId: string; sessionId: string }
-  | { ok: false; message: string }
-> {
+): Promise<SessionCheckResult> {
   const payload = await JwtAdapter.validateToken<{ id: string }>(token)
   if (!payload) return { ok: false, message: 'Invalid token' }
 
@@ -122,13 +147,23 @@ export async function verifySessionToken(
     include: { user: { select: { id: true, isActive: true } } },
   })
 
-  if (!session) return { ok: false, message: 'Session not found' }
-  if (session.expiresAt < new Date())
-    return { ok: false, message: 'Session expired' }
-  if (!session.user.isActive)
-    return { ok: false, message: 'User account is inactive' }
+  return validateSessionRecord(session)
+}
 
-  return { ok: true, userId: session.user.id, sessionId: session.id }
+/**
+ * Verify a live session by id. Used by the SSE recheck for ticket-based
+ * streams: the single-use ticket carries the session id but never the bearer
+ * token, so re-verification cannot replay the ticket itself.
+ */
+export async function verifySessionById(
+  sessionId: string
+): Promise<SessionCheckResult> {
+  const session = await db.session.findUnique({
+    where: { id: sessionId },
+    include: { user: { select: { id: true, isActive: true } } },
+  })
+
+  return validateSessionRecord(session)
 }
 
 /**

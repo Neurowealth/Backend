@@ -199,11 +199,16 @@ user's jurisdiction, and a bare `2025` for a UK/AU user is a 400 suggesting
 
 | Jurisdiction | Long-term after | Treatment (`longTermEffect`) |
 | ------------ | --------------- | ---------------------------- |
-| US | 365 days | `RATE_SPLIT`: separate short/long totals, no reduction. |
+| US | More than 12 calendar months | `RATE_SPLIT`: separate short/long totals, no reduction. |
 | UK | n/a | `NONE`: no long/short split. |
-| DE | 366 days | `FULL_EXEMPTION`: a long-term disposal is not taxable. |
-| AU | 365 days | `FLAT_DISCOUNT` 50%: the CGT discount on long-term gains. |
-| CA | 0 days | `FLAT_DISCOUNT` 50%: the inclusion rate, so every disposal counts at half. |
+| DE | More than 12 calendar months | `FULL_EXEMPTION`: a long-term disposal is not taxable. |
+| AU | 12 calendar months or more | `FLAT_DISCOUNT` 50%: the CGT discount on long-term gains. |
+| CA | From acquisition | `FLAT_DISCOUNT` 50%: the inclusion rate, so every disposal counts at half. |
+
+Thresholds are calendar-based: the comparison is `acquiredAt` plus N months in
+UTC, not a fixed number of days. That keeps a leap year from shifting the
+boundary (a US lot bought 2023-03-01 and sold 2024-03-01 is exactly one year,
+so it remains short-term; sold 2024-03-02 it is long-term).
 
 Each disposal keeps its raw `realizedGain` and gets a `taxableGain` after
 this treatment (also a CSV column). The totals report both:

@@ -139,14 +139,37 @@ function holdingPeriodDaysBetween(acquiredAt: Date, disposedAt: Date): number {
   return Math.floor((disposedAt.getTime() - acquiredAt.getTime()) / msPerDay)
 }
 
+/**
+ * Add whole calendar months in UTC, clamping the day to the target month's
+ * length (e.g. 31 Jan + 1 month = 28/29 Feb). Calendar arithmetic is the point
+ * here: a fixed day count drifts across leap years, so "one year" must mean
+ * the same calendar date one year later, not 365/366 days.
+ */
+function addMonthsUtc(date: Date, months: number): Date {
+  const result = new Date(date.getTime())
+  const day = result.getUTCDate()
+  result.setUTCDate(1)
+  result.setUTCMonth(result.getUTCMonth() + months)
+  const daysInTargetMonth = new Date(
+    Date.UTC(result.getUTCFullYear(), result.getUTCMonth() + 1, 0)
+  ).getUTCDate()
+  result.setUTCDate(Math.min(day, daysInTargetMonth))
+  return result
+}
+
 function isLongTerm(
   profile: TaxProfile,
-  holdingPeriodDays: number
+  acquiredAt: Date,
+  disposedAt: Date
 ): boolean | null {
-  if (profile.holdingPeriod.longTermEffect.kind === 'NONE') {
+  const rule = profile.holdingPeriod
+  if (rule.longTermEffect.kind === 'NONE') {
     return null
   }
-  return holdingPeriodDays >= profile.holdingPeriod.longTermThresholdDays
+  const threshold = addMonthsUtc(acquiredAt, rule.longTermThresholdMonths)
+  return rule.longTermThresholdInclusive
+    ? disposedAt.getTime() >= threshold.getTime()
+    : disposedAt.getTime() > threshold.getTime()
 }
 
 const str = (value: Decimal | null): string | null =>
@@ -241,7 +264,7 @@ export async function buildTaxReport(
       row.lot.acquiredAt,
       row.disposedAt
     )
-    const longTerm = isLongTerm(profile, holdingPeriodDays)
+    const longTerm = isLongTerm(profile, row.lot.acquiredAt, row.disposedAt)
     return {
       disposedAt: row.disposedAt.toISOString(),
       assetSymbol: row.assetSymbol,
