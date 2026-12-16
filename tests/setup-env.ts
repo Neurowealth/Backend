@@ -20,3 +20,8 @@ dotenv.config({
   path: path.resolve(__dirname, '..', '.env.test'),
   override: true,
 })
+
+// Unit tests run without a live Postgres; keep Telegram/WhatsApp user state
+// in the in-memory backend. DB-backed store behavior is covered by unit tests
+// that instantiate the Prisma store with a mocked client.
+process.env.MESSAGING_STATE_BACKEND = 'memory'

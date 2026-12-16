@@ -89,7 +89,7 @@ async function linkedAndFundedChat(
   const reply = await handleTelegramMessage(chat, `link ${codeMatch?.[1]}`)
   expect(reply).toContain('linked')
 
-  const user = getTelegramUser(chat)!
+  const user = (await getTelegramUser(chat))!
   // Directly set the balance via the test view.
   ;(user as { balance: number }).balance = balance
   return chat
@@ -116,7 +116,7 @@ describe('Telegram financial confirmation (#402)', () => {
     expect(res).toMatch(/confirm/i)
     expect(res).toMatch(/withdraw 50/i)
     // Balance untouched — nothing executed.
-    expect(getTelegramUser(String(CHAT))!.balance).toBe(500)
+    expect((await getTelegramUser(String(CHAT)))!.balance).toBe(500)
   })
 
   it('uses the real withdrawal path only after an affirmative reply, and never fakes success', async () => {
@@ -132,7 +132,7 @@ describe('Telegram financial confirmation (#402)', () => {
     )
     expect(res).toMatch(/unavailable/i)
     expect(res).not.toMatch(/withdrawal request received/i)
-    expect(getTelegramUser(String(CHAT))!.balance).toBe(500)
+    expect((await getTelegramUser(String(CHAT)))!.balance).toBe(500)
   })
 
   it('cancels the pending action on a negative reply without executing', async () => {
@@ -142,7 +142,7 @@ describe('Telegram financial confirmation (#402)', () => {
     const res = await handleTelegramMessage(CHAT, 'no')
 
     expect(res).toMatch(/cancel/i)
-    expect(getTelegramUser(String(CHAT))!.balance).toBe(500)
+    expect((await getTelegramUser(String(CHAT)))!.balance).toBe(500)
   })
 
   it('keeps the pending action when the reply is unrelated, instead of bypassing it', async () => {
@@ -153,11 +153,11 @@ describe('Telegram financial confirmation (#402)', () => {
 
     // Re-prompt, not a balance reply — the pending action is still live.
     expect(res).toMatch(/pending action/i)
-    expect(getTelegramUser(String(CHAT))!.balance).toBe(500)
+    expect((await getTelegramUser(String(CHAT)))!.balance).toBe(500)
 
     const confirmed = await handleTelegramMessage(CHAT, 'yes')
     expect(confirmed).toMatch(/unavailable/i)
-    expect(getTelegramUser(String(CHAT))!.balance).toBe(500)
+    expect((await getTelegramUser(String(CHAT)))!.balance).toBe(500)
   })
 
   it('does not require confirmation for a read-only balance command', async () => {
@@ -166,7 +166,7 @@ describe('Telegram financial confirmation (#402)', () => {
     const res = await handleTelegramMessage(CHAT, 'balance')
 
     expect(res).toMatch(/Your current balance/i)
-    expect(getTelegramUser(String(CHAT))!.balance).toBe(500)
+    expect((await getTelegramUser(String(CHAT)))!.balance).toBe(500)
   })
 
   it('confirms "withdraw all" but refuses it because the in-memory balance is not authoritative', async () => {
@@ -175,14 +175,14 @@ describe('Telegram financial confirmation (#402)', () => {
     const parked = await handleTelegramMessage(CHAT, 'withdraw all')
     expect(parked).toMatch(/withdraw all/i)
     expect(parked).toMatch(/confirm/i)
-    expect(getTelegramUser(String(CHAT))!.balance).toBe(500)
+    expect((await getTelegramUser(String(CHAT)))!.balance).toBe(500)
 
     const res = await handleTelegramMessage(CHAT, 'yes')
     expect(mockExecuteBotWithdrawal).toHaveBeenCalledWith(
       expect.objectContaining({ channel: 'telegram', all: true })
     )
     expect(res).not.toMatch(/withdrawal request received/i)
-    expect(getTelegramUser(String(CHAT))!.balance).toBe(500)
+    expect((await getTelegramUser(String(CHAT)))!.balance).toBe(500)
   })
 
   it('confirms a deposit command before showing deposit instructions', async () => {
@@ -253,7 +253,7 @@ describe('Telegram alert rules (#402)', () => {
 
     expect(res).toMatch(/Alert created/i)
     expect(mockCreateAlert).toHaveBeenCalledWith(
-      getTelegramUser(String(CHAT))!.walletAddress,
+      (await getTelegramUser(String(CHAT)))!.walletAddress,
       expect.objectContaining({
         metric: 'apy',
         protocolName: 'blend',
@@ -293,7 +293,7 @@ describe('Telegram alert rules (#402)', () => {
 
     expect(res).toMatch(/Alert deleted/i)
     expect(mockDeleteAlert).toHaveBeenCalledWith(
-      getTelegramUser(String(CHAT))!.walletAddress,
+      (await getTelegramUser(String(CHAT)))!.walletAddress,
       'a1'
     )
   })

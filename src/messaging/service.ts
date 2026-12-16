@@ -512,8 +512,8 @@ export class MessageDeliveryService {
           })
           if (user?.walletAddress) {
             const { getTelegramUser } = await import('../telegram/userManager')
-            // Check memory store for matching wallet
-            const tlgUser = getTelegramUser(user.walletAddress)
+            // Check persistent user store for matching wallet
+            const tlgUser = await getTelegramUser(user.walletAddress)
             if (tlgUser?.chatId) {
               return { channel: 'TELEGRAM', recipient: tlgUser.chatId }
             }

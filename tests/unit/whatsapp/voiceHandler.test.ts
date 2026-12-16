@@ -91,7 +91,7 @@ function useProvider(
 /** Verify + fund a user so financial intents can pass balance checks. */
 async function verifiedUser(phone: string, balance = 1000): Promise<void> {
   await handleWhatsAppMessage(phone, 'hello') // creates user, sends OTP
-  const user = getUserForTests(phone)!
+  const user = (await getUserForTests(phone))!
   // Directly flip verification + balance via the test view.
   ;(user as any).verified = true
   ;(user as any).balance = balance
@@ -130,7 +130,7 @@ describe('WhatsApp voice notes (#288)', () => {
     expect(res.body).toMatch(/confirm/i)
     expect(res.body).toMatch(/withdraw 50/i)
     // Balance untouched — nothing executed.
-    expect(getUserForTests(PHONE)!.balance).toBe(500)
+    expect((await getUserForTests(PHONE))!.balance).toBe(500)
   })
 
   it('routes the withdraw through the real path only after an affirmative reply (text)', async () => {
@@ -146,7 +146,7 @@ describe('WhatsApp voice notes (#288)', () => {
     )
     expect(res.body).toMatch(/unavailable/i)
     expect(res.body).not.toMatch(/withdrawal request received/i)
-    expect(getUserForTests(PHONE)!.balance).toBe(500)
+    expect((await getUserForTests(PHONE))!.balance).toBe(500)
   })
 
   it('accepts a voice "yes" as confirmation of a voice-originated action', async () => {
@@ -160,7 +160,7 @@ describe('WhatsApp voice notes (#288)', () => {
 
     expect(mockExecuteBotWithdrawal).toHaveBeenCalledTimes(1)
     expect(res.body).toMatch(/unavailable/i)
-    expect(getUserForTests(PHONE)!.balance).toBe(500)
+    expect((await getUserForTests(PHONE))!.balance).toBe(500)
   })
 
   it('cancels the pending action on a negative reply without executing', async () => {
@@ -171,7 +171,7 @@ describe('WhatsApp voice notes (#288)', () => {
     const res = await handleWhatsAppMessage(PHONE, 'no')
 
     expect(res.body).toMatch(/cancel/i)
-    expect(getUserForTests(PHONE)!.balance).toBe(500)
+    expect((await getUserForTests(PHONE))!.balance).toBe(500)
   })
 
   it('asks to repeat on a low-confidence transcription instead of parsing', async () => {
@@ -181,7 +181,7 @@ describe('WhatsApp voice notes (#288)', () => {
     const res = await handleWhatsAppMessage(PHONE, '', MEDIA)
 
     expect(res.body).toMatch(/repeat|type your command/i)
-    expect(getUserForTests(PHONE)!.balance).toBe(1000)
+    expect((await getUserForTests(PHONE))!.balance).toBe(1000)
   })
 
   it('responds gracefully to an unsupported audio format', async () => {
@@ -265,6 +265,6 @@ describe('WhatsApp voice notes (#288)', () => {
       expect.objectContaining({ channel: 'whatsapp', amount: 50 })
     )
     expect(res.body).toMatch(/unavailable/i)
-    expect(getUserForTests(PHONE)!.balance).toBe(500)
+    expect((await getUserForTests(PHONE))!.balance).toBe(500)
   })
 })

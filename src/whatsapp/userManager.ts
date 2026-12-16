@@ -1,6 +1,7 @@
 import crypto from 'crypto'
 import db from '../db'
 import { createCustodialWallet, getWalletByUserId } from '../stellar/wallet'
+import { getMessagingStateStore } from '../messaging/userStateStore'
 import {
   getGoalForUser,
   computeGoalProgress,
@@ -16,7 +17,7 @@ export type WhatsAppUser = {
   phone: string // Normalized phone number (no "whatsapp:" prefix)
   verified: boolean // True once the user has completed OTP verification
   walletAddress: string // Public key of the user's custodial Stellar wallet
-  balance: number // In-memory balance tracked for this user
+  balance: number // Stored balance tracked for this user
   // Pending OTP, present only between generateOtp() and a successful/expired verifyOtp()
   otp?: {
     code: string
@@ -34,9 +35,6 @@ export type PortfolioYieldSummary = {
   averageApy: number // Average APY (from snapshots, or latest protocol rates as fallback)
 }
 
-// In-memory user store, keyed by normalized phone number (replace with DB in production)
-const userStore = new Map<string, WhatsAppUser>()
-
 // How long an OTP stays valid after it is generated
 const OTP_TTL_MS = 1000 * 60 * 5 // 5 minutes
 
@@ -51,9 +49,11 @@ export function normalizePhone(phone: string): string {
 /**
  * Look up a user by phone number. Returns null if no such user exists.
  */
-export function getUserByPhone(phone: string): WhatsAppUser | null {
+export async function getUserByPhone(
+  phone: string
+): Promise<WhatsAppUser | null> {
   const normalized = normalizePhone(phone)
-  return userStore.get(normalized) ?? null
+  return getMessagingStateStore().getWhatsAppUser(normalized)
 }
 
 /**
@@ -63,104 +63,71 @@ export function getUserByPhone(phone: string): WhatsAppUser | null {
 export async function createOrGetUser(phone: string): Promise<WhatsAppUser> {
   const normalized = normalizePhone(phone)
 
-  // Return the existing user so we never create a second wallet for the same phone
-  const existing = userStore.get(normalized)
-  if (existing) {
-    return existing
-  }
-
-  // New user: generate an ID and provision a custodial wallet tied to it
-  const userId = crypto.randomUUID()
-  const wallet = await createCustodialWallet(userId)
-
-  // New users start unverified with a zero balance
-  const newUser: WhatsAppUser = {
-    id: userId,
-    phone: normalized,
-    verified: false,
-    walletAddress: wallet.publicKey,
-    balance: 0,
-  }
-
-  userStore.set(normalized, newUser)
-  return newUser
+  // Concurrency-safe create: the store serializes first contact per phone
+  // and returns the existing row so only one wallet is provisioned.
+  return getMessagingStateStore().createOrGetWhatsAppUser(
+    normalized,
+    async (userId) => {
+      const wallet = await createCustodialWallet(userId)
+      return { walletAddress: wallet.publicKey }
+    }
+  )
 }
 
 /**
  * Generate a 6-digit OTP for the user and store it with an expiry time.
  * Throws if the user does not exist. Overwrites any previous pending OTP.
- *
- * NOTE: Math.random() is not cryptographically secure; consider
- * crypto.randomInt(100000, 1000000) for production use.
  */
-export function generateOtp(phone: string): string {
-  const user = getUserByPhone(phone)
+export async function generateOtp(phone: string): Promise<string> {
+  const user = await getUserByPhone(phone)
   if (!user) {
     throw new Error('User not found')
   }
 
-  // Random integer in the range 100000-999999, so it is always exactly 6 digits
-  const code = Math.floor(100000 + Math.random() * 900000).toString()
-  user.otp = {
+  // Crypto-secure integer in [100000, 1000000), always exactly 6 digits.
+  const code = crypto.randomInt(100000, 1000000).toString()
+  const stored = await getMessagingStateStore().setWhatsAppOtp(
+    user.phone,
     code,
-    expiresAt: Date.now() + OTP_TTL_MS,
+    new Date(Date.now() + OTP_TTL_MS)
+  )
+  if (!stored) {
+    throw new Error('User not found')
   }
-
-  // Update store for reference
-  userStore.set(user.phone, user)
 
   return code
 }
 
 /**
  * Check a submitted OTP against the stored one.
- * Returns true (and marks the user verified) only if the code matches and has not expired.
- * The OTP is cleared on success and on expiry, but not on a wrong guess.
- *
- * NOTE: There is no limit on failed attempts, so a 6-digit code could be
- * brute-forced; consider adding attempt limiting.
+ * Returns true (and marks the user verified) only if the code matches and has
+ * not expired. Single-use and concurrency-safe at the store layer: a racing
+ * verification of the same code succeeds at most once.
  */
-export function verifyOtp(phone: string, code: string): boolean {
-  const user = getUserByPhone(phone)
-  // Fail if the user is unknown or never requested an OTP
-  if (!user || !user.otp) {
-    return false
-  }
-
-  // Expired: discard the OTP so it cannot be reused, and reject
-  const now = Date.now()
-  if (now > user.otp.expiresAt) {
-    delete user.otp
-    userStore.set(user.phone, user)
-    return false
-  }
-
-  // Wrong code: reject but leave the OTP in place so the user can retry
-  if (user.otp.code !== code) {
-    return false
-  }
-
-  // Correct and in time: mark verified and consume the OTP (single use)
-  user.verified = true
-  delete user.otp
-  userStore.set(user.phone, user)
-  return true
+export async function verifyOtp(phone: string, code: string): Promise<boolean> {
+  return getMessagingStateStore().verifyWhatsAppOtp(
+    normalizePhone(phone),
+    code,
+    new Date()
+  )
 }
 
 /**
  * Get the user's public wallet address, or null if the user does not exist.
  */
-export function getUserWalletAddress(phone: string): string | null {
-  const user = getUserByPhone(phone)
+export async function getUserWalletAddress(
+  phone: string
+): Promise<string | null> {
+  const user = await getUserByPhone(phone)
   if (!user) return null
   return user.walletAddress
 }
 
 /**
- * Get the user's in-memory balance, or null if the user does not exist.
+ * Get the user's stored balance, or null if the user does not exist.
  */
-export function getBalance(phone: string): number | null {
-  const user = getUserByPhone(phone)
+export async function getBalance(phone: string): Promise<number | null> {
+  const user = await getUserByPhone(phone)
   return user ? user.balance : null
 }
 
@@ -168,7 +135,7 @@ export function getBalance(phone: string): number | null {
  * Build a yield summary for the user's active positions.
  *
  * - Returns null if the user is unknown.
- * - Returns zeroed earnings (with the in-memory balance) if the user has no DB
+ * - Returns zeroed earnings (with the stored balance) if the user has no DB
  *   record or no active positions.
  * - Period earnings cover the last 30 days. Average APY comes from yield
  *   snapshots in that window, falling back to the latest protocol supply rates
@@ -177,7 +144,7 @@ export function getBalance(phone: string): number | null {
 export async function getPortfolioYieldSummary(
   phone: string
 ): Promise<PortfolioYieldSummary | null> {
-  const user = getUserByPhone(phone)
+  const user = await getUserByPhone(phone)
   if (!user) {
     return null
   }
@@ -188,7 +155,7 @@ export async function getPortfolioYieldSummary(
     select: { id: true },
   })
 
-  // No DB record yet: nothing has been earned, so report only the in-memory balance
+  // No DB record yet: nothing has been earned, so report only the stored balance
   if (!dbUser) {
     return {
       totalBalance: user.balance,
@@ -310,7 +277,7 @@ export async function getPortfolioYieldSummary(
 export async function getGoalStatus(
   phone: string
 ): Promise<GoalProgress | null> {
-  const user = getUserByPhone(phone)
+  const user = await getUserByPhone(phone)
   if (!user) {
     return null
   }
@@ -331,14 +298,20 @@ export async function getGoalStatus(
   return computeGoalProgress(goal.id)
 }
 
-export function incrementBalance(phone: string, amount: number): number {
-  const user = getUserByPhone(phone)
+export async function incrementBalance(
+  phone: string,
+  amount: number
+): Promise<number> {
+  const normalized = normalizePhone(phone)
+  const user = await getMessagingStateStore().getWhatsAppUser(normalized)
   if (!user) {
     throw new Error('User not found')
   }
-  user.balance = Math.max(0, user.balance + amount)
-  userStore.set(user.phone, user)
-  return user.balance
+  const updated = await getMessagingStateStore().updateWhatsAppBalance(
+    normalized,
+    (balance) => Math.max(0, balance + amount)
+  )
+  return updated.balance
 }
 
 /**
@@ -346,14 +319,20 @@ export function incrementBalance(phone: string, amount: number): number {
  * Throws if the user does not exist. The balance is floored at 0, so
  * overdrawing silently clamps instead of failing.
  */
-export function decrementBalance(phone: string, amount: number): number {
-  const user = getUserByPhone(phone)
+export async function decrementBalance(
+  phone: string,
+  amount: number
+): Promise<number> {
+  const normalized = normalizePhone(phone)
+  const user = await getMessagingStateStore().getWhatsAppUser(normalized)
   if (!user) {
     throw new Error('User not found')
   }
-  user.balance = Math.max(0, user.balance - amount)
-  userStore.set(user.phone, user)
-  return user.balance
+  const updated = await getMessagingStateStore().updateWhatsAppBalance(
+    normalized,
+    (balance) => Math.max(0, balance - amount)
+  )
+  return updated.balance
 }
 
 // --- Test helpers ---
@@ -361,7 +340,9 @@ export function decrementBalance(phone: string, amount: number): number {
 /**
  * Test-only accessor for a user record (e.g. to read the pending OTP).
  */
-export function getUserForTests(phone: string): WhatsAppUser | null {
+export async function getUserForTests(
+  phone: string
+): Promise<WhatsAppUser | null> {
   return getUserByPhone(phone)
 }
 
@@ -369,7 +350,13 @@ export function getUserForTests(phone: string): WhatsAppUser | null {
  * Test-only reset: wipes the in-memory user store between tests.
  */
 export function clearUsersForTests(): void {
-  userStore.clear()
+  const store = getMessagingStateStore()
+  if (!store.clearForTests) {
+    throw new Error(
+      'clearUsersForTests requires MESSAGING_STATE_BACKEND=memory'
+    )
+  }
+  store.clearForTests()
 }
 
 /**
@@ -377,7 +364,7 @@ export function clearUsersForTests(): void {
  * Throws if the user does not exist.
  */
 export async function ensureWalletDecrypted(phone: string) {
-  const user = getUserByPhone(phone)
+  const user = await getUserByPhone(phone)
   if (!user) throw new Error('User not found')
 
   // Read from wallet store to ensure decryption works.

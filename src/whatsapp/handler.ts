@@ -185,8 +185,8 @@ async function executeIntent(
   switch (intent.action) {
     case 'balance': {
       // Fall back to safe defaults rather than failing if data is missing.
-      const balance = getBalance(normalizedPhone) ?? 0
-      const address = getUserWalletAddress(normalizedPhone) ?? 'unknown'
+      const balance = (await getBalance(normalizedPhone)) ?? 0
+      const address = (await getUserWalletAddress(normalizedPhone)) ?? 'unknown'
       return { body: formatBalanceMessage(balance, address) }
     }
 
@@ -197,7 +197,7 @@ async function executeIntent(
       if (!amount || amount <= 0) {
         return { body: 'Please specify a deposit amount, e.g. "deposit 10".' }
       }
-      const address = getUserWalletAddress(normalizedPhone)
+      const address = await getUserWalletAddress(normalizedPhone)
       return { body: formatDepositInstruction(amount, address ?? 'unknown') }
     }
 
@@ -252,7 +252,7 @@ async function executeIntent(
         }
       }
       // Map the phone to a DB user via the wallet address.
-      const wallet = getUserWalletAddress(normalizedPhone)
+      const wallet = await getUserWalletAddress(normalizedPhone)
       if (!wallet) {
         return { body: 'Your account is not fully set up yet.' }
       }
@@ -288,7 +288,7 @@ async function executeIntent(
     }
 
     case 'pause_recurring_deposit': {
-      const wallet = getUserWalletAddress(normalizedPhone)
+      const wallet = await getUserWalletAddress(normalizedPhone)
       if (!wallet) {
         return { body: 'Your account is not fully set up yet.' }
       }
@@ -316,7 +316,7 @@ async function executeIntent(
     }
 
     case 'alert_create': {
-      const walletAddress = getUserWalletAddress(normalizedPhone)
+      const walletAddress = await getUserWalletAddress(normalizedPhone)
       if (!walletAddress) {
         return { body: 'I could not find your account. Please try again.' }
       }
@@ -335,7 +335,7 @@ async function executeIntent(
     }
 
     case 'alert_list': {
-      const walletAddress = getUserWalletAddress(normalizedPhone)
+      const walletAddress = await getUserWalletAddress(normalizedPhone)
       if (!walletAddress) {
         return { body: 'I could not find your account. Please try again.' }
       }
@@ -344,7 +344,7 @@ async function executeIntent(
     }
 
     case 'alert_delete': {
-      const walletAddress = getUserWalletAddress(normalizedPhone)
+      const walletAddress = await getUserWalletAddress(normalizedPhone)
       if (!walletAddress) {
         return { body: 'I could not find your account. Please try again.' }
       }
@@ -428,7 +428,7 @@ async function resolveMessageText(
  */
 async function resolveDbUserId(phone: string): Promise<string | null> {
   try {
-    const walletAddress = getUserWalletAddress(phone)
+    const walletAddress = await getUserWalletAddress(phone)
     if (!walletAddress) return null
     const user = await db.user.findFirst({
       where: { walletAddress },
@@ -520,10 +520,10 @@ export async function handleWhatsAppMessage(
   if (!user.verified) {
     const codeFromMessage = extractOtpCode(message)
     if (codeFromMessage) {
-      const success = verifyOtp(normalizedPhone, codeFromMessage)
+      const success = await verifyOtp(normalizedPhone, codeFromMessage)
       if (success) {
         // Verified: show the wallet address and the command menu.
-        const wallet = getUserWalletAddress(normalizedPhone)
+        const wallet = await getUserWalletAddress(normalizedPhone)
         return {
           body: `✅ Your account is now verified!\nYour wallet address is: ${wallet}\n\n${formatHelpMessage()}`,
         }
@@ -538,7 +538,7 @@ export async function handleWhatsAppMessage(
 
     // Send OTP for new user or re-send if not verified
     // (each non-code message from an unverified user generates a fresh code)
-    const otp = generateOtp(normalizedPhone)
+    const otp = await generateOtp(normalizedPhone)
     return { body: formatOtpMessage(otp) }
   }
 

@@ -3059,3 +3059,47 @@ model MessageDelivery {
   @@index([createdAt])
   @@map("message_deliveries")
 }
+
+// ── Persistent Telegram / WhatsApp user state (#1016) ─────────────────────
+// Shared across replicas so user linking, OTP verification, and balances no
+// longer depend on process-local maps. Link codes and OTPs carry explicit
+// expiry timestamps and are purged by the messaging_state_cleanup job.
+
+model TelegramUser {
+  id            String   @id @default(uuid())
+  chatId        String   @unique
+  linked        Boolean  @default(false)
+  walletAddress String
+  balance       Decimal  @default(0) @db.Decimal(36, 18)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@map("telegram_users")
+}
+
+model TelegramLinkCode {
+  code      String    @id
+  chatId    String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([chatId])
+  @@index([expiresAt])
+  @@map("telegram_link_codes")
+}
+
+model WhatsAppUser {
+  id            String    @id @default(uuid())
+  phone         String    @unique
+  verified      Boolean   @default(false)
+  walletAddress String
+  balance       Decimal   @default(0) @db.Decimal(36, 18)
+  otpCode       String?
+  otpExpiresAt  DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([otpExpiresAt])
+  @@map("whatsapp_users")
+}

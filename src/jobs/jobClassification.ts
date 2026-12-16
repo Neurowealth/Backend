@@ -20,6 +20,7 @@ export const JOB_CLASSIFICATION: Record<string, JobConcurrencyClass> = {
   approval_expiry_sweep: 'locked',
   fiat_reconciliation: 'locked',
   linked_external_wallet_sync: 'idempotent-by-design',
+  messaging_state_cleanup: 'idempotent-by-design',
   'loan-accrual': 'idempotent-by-design',
   'loan-liquidation-monitor': 'locked',
   message_delivery_sweep: 'idempotent-by-design',

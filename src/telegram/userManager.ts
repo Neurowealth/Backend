@@ -1,5 +1,6 @@
-import crypto from 'crypto'
+import crypto from 'node:crypto'
 import { createCustodialWallet } from '../stellar/wallet'
+import { getMessagingStateStore } from '../messaging/userStateStore'
 
 export type TelegramUser = {
   id: string
@@ -9,99 +10,114 @@ export type TelegramUser = {
   balance: number
 }
 
-const userStore = new Map<string, TelegramUser>()
-
 const linkCodeTtlMs = 10 * 60 * 1000
-const linkCodes = new Map<
-  string,
-  { code: string; chatId: string; expiresAt: number; used: boolean }
->()
+const LINK_CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
 
-export function clearTelegramUsersForTests(): void {
-  userStore.clear()
-  linkCodes.clear()
+function generateLinkCodeValue(): string {
+  let suffix = ''
+  for (let i = 0; i < 6; i++) {
+    suffix += LINK_CODE_ALPHABET[crypto.randomInt(LINK_CODE_ALPHABET.length)]
+  }
+  return `TLG-${suffix}`
 }
 
-export function getTelegramUser(chatId: string): TelegramUser | null {
-  return userStore.get(`chat:${chatId}`) ?? null
+export function clearTelegramUsersForTests(): void {
+  const store = getMessagingStateStore()
+  if (!store.clearForTests) {
+    throw new Error(
+      'clearTelegramUsersForTests requires MESSAGING_STATE_BACKEND=memory'
+    )
+  }
+  store.clearForTests()
+}
+
+export async function getTelegramUser(
+  chatId: string
+): Promise<TelegramUser | null> {
+  return getMessagingStateStore().getTelegramUser(chatId)
 }
 
 export async function createOrGetTelegramUser(
   chatId: string
 ): Promise<TelegramUser> {
-  const existing = getTelegramUser(chatId)
-  if (existing) return existing
-
-  const userId = crypto.randomUUID()
-  const wallet = await createCustodialWallet(userId)
-  const user: TelegramUser = {
-    id: userId,
+  return getMessagingStateStore().createOrGetTelegramUser(
     chatId,
-    linked: false,
-    walletAddress: wallet.publicKey,
-    balance: 0,
-  }
-
-  userStore.set(`chat:${chatId}`, user)
-  return user
+    async (userId) => {
+      const wallet = await createCustodialWallet(userId)
+      return { walletAddress: wallet.publicKey }
+    }
+  )
 }
 
-export function createLinkCode(chatId: string): string {
-  const code = `TLG-${Math.random().toString(36).slice(2, 8).toUpperCase()}`
-  linkCodes.set(code, {
-    code,
-    chatId,
-    expiresAt: Date.now() + linkCodeTtlMs,
-    used: false,
-  })
-  return code
+function isLinkCodeCollision(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const candidate = error as { code?: string; message?: string }
+  return (
+    candidate.code === 'P2002' || candidate.message === 'Link code collision'
+  )
 }
 
-export function consumeLinkCode(code: string): string | null {
-  const record = linkCodes.get(code)
-  if (!record || record.used) return null
-
-  if (Date.now() > record.expiresAt) {
-    linkCodes.delete(code)
-    return null
+export async function createLinkCode(chatId: string): Promise<string> {
+  const store = getMessagingStateStore()
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = generateLinkCodeValue()
+    try {
+      await store.createTelegramLinkCode(
+        code,
+        chatId,
+        new Date(Date.now() + linkCodeTtlMs)
+      )
+      return code
+    } catch (error) {
+      // Extremely rare primary-key collision; retry with a fresh code.
+      if (!isLinkCodeCollision(error) || attempt === 4) throw error
+    }
   }
+  throw new Error('Failed to generate a unique link code')
+}
 
-  record.used = true
-  linkCodes.set(code, record)
-  return record.chatId
+export async function consumeLinkCode(code: string): Promise<string | null> {
+  return getMessagingStateStore().consumeTelegramLinkCode(code, new Date())
 }
 
 export async function linkTelegramChat(
   chatId: string,
   code: string
 ): Promise<TelegramUser> {
-  const linkedChatId = consumeLinkCode(code)
+  const linkedChatId = await consumeLinkCode(code)
   if (!linkedChatId) {
     throw new Error('Invalid or expired link code')
   }
 
-  const user = await createOrGetTelegramUser(chatId)
-  user.linked = true
-  userStore.set(`chat:${chatId}`, user)
-  return user
+  await createOrGetTelegramUser(chatId)
+  return getMessagingStateStore().linkTelegramUser(chatId)
 }
 
-export function getUserWalletAddress(chatId: string): string | null {
-  return getTelegramUser(chatId)?.walletAddress ?? null
+export async function getUserWalletAddress(
+  chatId: string
+): Promise<string | null> {
+  return (await getTelegramUser(chatId))?.walletAddress ?? null
 }
 
-export function getBalance(chatId: string): number | null {
-  return getTelegramUser(chatId)?.balance ?? null
+export async function getBalance(chatId: string): Promise<number | null> {
+  return (await getTelegramUser(chatId))?.balance ?? null
 }
 
-export function decrementBalance(chatId: string, amount: number): number {
-  const user = getTelegramUser(chatId)
+export async function decrementBalance(
+  chatId: string,
+  amount: number
+): Promise<number> {
+  const user = await getTelegramUser(chatId)
   if (!user) throw new Error('User not found')
-  user.balance = Math.max(0, user.balance - amount)
-  userStore.set(`chat:${chatId}`, user)
-  return user.balance
+  const updated = await getMessagingStateStore().updateTelegramBalance(
+    chatId,
+    (balance) => Math.max(0, balance - amount)
+  )
+  return updated.balance
 }
 
-export function getUserForTests(chatId: string): TelegramUser | null {
+export async function getUserForTests(
+  chatId: string
+): Promise<TelegramUser | null> {
   return getTelegramUser(chatId)
 }

@@ -104,7 +104,7 @@ async function tryAssistantFallback(
   if (!config.assistant.enabled) return null
 
   try {
-    const walletAddress = getUserWalletAddress(chatId)
+    const walletAddress = await getUserWalletAddress(chatId)
     if (!walletAddress) return null
     const user = await db.user.findFirst({
       where: { walletAddress },
@@ -137,8 +137,8 @@ async function executeIntent(
 ): Promise<TelegramResponse> {
   switch (intent.action) {
     case 'balance': {
-      const balance = getBalance(chatId) ?? 0
-      const address = getUserWalletAddress(chatId) ?? 'unknown'
+      const balance = (await getBalance(chatId)) ?? 0
+      const address = (await getUserWalletAddress(chatId)) ?? 'unknown'
       return { body: formatBalanceMessage(balance, address) }
     }
     case 'deposit': {
@@ -146,7 +146,7 @@ async function executeIntent(
       if (!amount || amount <= 0) {
         return { body: 'Please specify a deposit amount, e.g. "/deposit 10".' }
       }
-      const address = getUserWalletAddress(chatId) ?? 'unknown'
+      const address = (await getUserWalletAddress(chatId)) ?? 'unknown'
       return { body: formatDepositInstruction(amount, address) }
     }
     case 'withdraw': {
@@ -164,7 +164,7 @@ async function executeIntent(
     case 'help':
       return { body: formatHelpMessage() }
     case 'alert_create': {
-      const walletAddress = getUserWalletAddress(chatId)
+      const walletAddress = await getUserWalletAddress(chatId)
       if (!walletAddress) {
         return { body: 'I could not find your account. Please try again.' }
       }
@@ -185,7 +185,7 @@ async function executeIntent(
       return { body: formatAlertCreatedReply(result.rule) }
     }
     case 'alert_list': {
-      const walletAddress = getUserWalletAddress(chatId)
+      const walletAddress = await getUserWalletAddress(chatId)
       if (!walletAddress) {
         return { body: 'I could not find your account. Please try again.' }
       }
@@ -193,7 +193,7 @@ async function executeIntent(
       return { body: formatAlertListReply(rules) }
     }
     case 'alert_delete': {
-      const walletAddress = getUserWalletAddress(chatId)
+      const walletAddress = await getUserWalletAddress(chatId)
       if (!walletAddress) {
         return { body: 'I could not find your account. Please try again.' }
       }
@@ -234,7 +234,7 @@ export async function handleTelegramMessage(
       }
     }
 
-    const code = createLinkCode(normalizedChatId)
+    const code = await createLinkCode(normalizedChatId)
     return formatLinkInstructions(code)
   }
 

@@ -73,6 +73,7 @@ import { schedulePortfolioRiskJob } from './jobs/portfolioRisk'
 import { scheduleApprovalExpiry } from './jobs/approvalExpiry'
 import { scheduleReserveReconciliation } from './jobs/reserveReconciliation'
 import { scheduleMessageDeliverySweep } from './jobs/messageDeliverySweep'
+import { scheduleMessagingStateCleanup } from './jobs/messagingStateCleanup'
 import { scheduleSignerRotation } from './jobs/signerRotation'
 import { scheduleLoanAccrual } from './jobs/loanAccrual'
 import { scheduleLoanLiquidationMonitor } from './jobs/loanLiquidationMonitor'
@@ -134,6 +135,7 @@ let portfolioRiskJobHandle: NodeJS.Timeout | null = null
 let approvalExpiryHandle: NodeJS.Timeout | null = null
 let reserveReconciliationHandle: NodeJS.Timeout | null = null
 let messageDeliverySweepHandle: NodeJS.Timeout | null = null
+let messagingStateCleanupHandle: NodeJS.Timeout | null = null
 let signerRotationHandle: NodeJS.Timeout | null = null
 let outboundNotificationsHandle: NodeJS.Timeout | null = null
 let linkedExternalWalletSyncHandle: NodeJS.Timeout | null = null
@@ -509,6 +511,12 @@ async function gracefulShutdown(signal: string): Promise<void> {
     logger.info('[Shutdown] Message delivery sweep timer cleared')
   }
 
+  if (messagingStateCleanupHandle) {
+    clearInterval(messagingStateCleanupHandle)
+    messagingStateCleanupHandle = null
+    logger.info('[Shutdown] Messaging state cleanup timer cleared')
+  }
+
   if (signerRotationHandle) {
     clearInterval(signerRotationHandle)
     signerRotationHandle = null
@@ -811,6 +819,7 @@ async function main(): Promise<void> {
   approvalExpiryHandle = scheduleApprovalExpiry()
   reserveReconciliationHandle = scheduleReserveReconciliation()
   messageDeliverySweepHandle = scheduleMessageDeliverySweep()
+  messagingStateCleanupHandle = scheduleMessagingStateCleanup()
   signerRotationHandle = scheduleSignerRotation()
   outboundNotificationsHandle = scheduleOutboundNotifications()
   linkedExternalWalletSyncHandle = scheduleLinkedExternalWalletSync()
