@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { handleSseConnection } from '../../../src/sse/handler'
+import { handleSseConnection, parseSseAfterSeq } from '../../../src/sse/handler'
 import {
   deliverToLocalSubscribers,
   countLocalSubscribers,
@@ -299,5 +299,119 @@ describe('SSE Handler lifecycle and gap-free replay', () => {
     expect(writes.join('')).toContain('event: session_revoked')
     expect(res.end).toHaveBeenCalled()
     expect(getSseConnectionCount()).toBe(0)
+  })
+})
+
+describe('parseSseAfterSeq (#991)', () => {
+  it('accepts plain non-negative integers', () => {
+    expect(parseSseAfterSeq('0')).toBe(0)
+    expect(parseSseAfterSeq('42')).toBe(42)
+    expect(parseSseAfterSeq('  7  ')).toBe(7)
+    expect(parseSseAfterSeq(String(Number.MAX_SAFE_INTEGER))).toBe(
+      Number.MAX_SAFE_INTEGER
+    )
+  })
+
+  it('rejects negative, fractional, partial, and unsafe values', () => {
+    expect(parseSseAfterSeq('-1')).toBeNull()
+    expect(parseSseAfterSeq('-0')).toBeNull()
+    expect(parseSseAfterSeq('10.5')).toBeNull()
+    expect(parseSseAfterSeq('10abc')).toBeNull()
+    expect(parseSseAfterSeq('abc')).toBeNull()
+    expect(parseSseAfterSeq('1e3')).toBeNull()
+    expect(parseSseAfterSeq('')).toBeNull()
+    expect(parseSseAfterSeq('   ')).toBeNull()
+    expect(parseSseAfterSeq(String(Number.MAX_SAFE_INTEGER + 1))).toBeNull()
+    expect(parseSseAfterSeq('99999999999999999999')).toBeNull()
+    expect(parseSseAfterSeq(42)).toBeNull()
+    expect(parseSseAfterSeq(undefined)).toBeNull()
+    expect(parseSseAfterSeq(null)).toBeNull()
+  })
+})
+
+describe('SSE replay cursor validation (#991)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks()
+    resetHub()
+    resetSseConnectionsForTests()
+    ;(authenticateStreamRequest as jest.Mock).mockResolvedValue({
+      ok: true,
+      viewerUserId: 'user-1',
+      streamUserId: 'user-1',
+      allowedTopics: ['transfers', 'trades'],
+    })
+    mockDb.userEvent = {
+      findMany: jest.fn().mockResolvedValue([]),
+      findFirst: jest.fn().mockResolvedValue(null),
+    }
+  })
+
+  afterEach(() => {
+    resetHub()
+    resetSseConnectionsForTests()
+  })
+
+  function makeReqRes(headers: Record<string, string>, query: any) {
+    const req: any = new EventEmitter()
+    req.headers = headers
+    req.query = query
+    const res: any = {
+      setHeader: jest.fn(),
+      flushHeaders: jest.fn(),
+      write: jest.fn(() => true),
+      end: jest.fn(),
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+      destroyed: false,
+      writableEnded: false,
+      writableLength: 0,
+    }
+    return { req, res }
+  }
+
+  it('ignores a negative Last-Event-ID and does not replay', async () => {
+    const { req, res } = makeReqRes(
+      { 'last-event-id': '-5' },
+      { topics: 'transfers' }
+    )
+    await handleSseConnection(req, res)
+    expect(mockDb.userEvent.findMany).not.toHaveBeenCalled()
+    req.emit('close')
+  })
+
+  it('ignores an unsafe Last-Event-ID and does not replay', async () => {
+    const { req, res } = makeReqRes(
+      { 'last-event-id': '99999999999999999999' },
+      { topics: 'transfers' }
+    )
+    await handleSseConnection(req, res)
+    expect(mockDb.userEvent.findMany).not.toHaveBeenCalled()
+    req.emit('close')
+  })
+
+  it('falls back to a valid afterSeq when the header is malformed', async () => {
+    const { req, res } = makeReqRes(
+      { 'last-event-id': 'not-a-number' },
+      { topics: 'transfers', afterSeq: '7' }
+    )
+    await handleSseConnection(req, res)
+    expect(mockDb.userEvent.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          seq: { gt: BigInt(7) },
+        }),
+      })
+    )
+    req.emit('close')
+  })
+
+  it('ignores a malformed afterSeq query param', async () => {
+    const { req, res } = makeReqRes(
+      {},
+      { topics: 'transfers', afterSeq: '10.5' }
+    )
+    await handleSseConnection(req, res)
+    expect(mockDb.userEvent.findMany).not.toHaveBeenCalled()
+    req.emit('close')
   })
 })
