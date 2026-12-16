@@ -15,6 +15,7 @@
  * A tick that loses the lock contest is skipped, not queued.
  */
 import { logger } from '../utils/logger'
+import { randomFloat } from '../utils/rng'
 import { computeBackoffMs } from '../outbox/stateMachine'
 import { recordJobCompletion, recordJobRetry } from '../utils/job-metrics'
 import db from '../db'
@@ -107,7 +108,7 @@ export async function runJobWithRetry(
   const maxAttempts = options.maxAttempts ?? JOB_MAX_ATTEMPTS
   const baseDelayMs = options.baseDelayMs ?? JOB_BACKOFF_BASE_MS
   const maxDelayMs = options.maxDelayMs ?? JOB_BACKOFF_MAX_MS
-  const random = options.random ?? Math.random
+  const random = options.random ?? randomFloat
   const sleep = options.sleep ?? defaultSleep
 
   let lastError: unknown

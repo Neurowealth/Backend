@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { logger } from '../utils/logger'
+import { randomUUID } from '../utils/rng'
 import { enqueueOutboundNotification } from '../services/outboundNotifications'
 import { mailWebhookRejectionsTotal } from '../utils/metrics'
 import {
@@ -111,7 +112,7 @@ export class MockMailProvider implements MailProvider {
       throw new Error('Email message must include a plaintext part')
     }
     this.sentMessages.push(message)
-    const messageId = `msg_mock_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    const messageId = `msg_mock_${Date.now()}_${randomUUID()}`
     logger.info(
       `[MockMailProvider] Sent email to ${message.to}: ${message.subject}`
     )

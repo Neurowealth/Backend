@@ -1,6 +1,6 @@
-import crypto from 'node:crypto'
 import db from '../db'
 import { logger } from '../utils/logger'
+import { fullJitterDelayMs, randomUUID } from '../utils/rng'
 import { buildSignatureHeader } from '../utils/webhookSignature'
 import { validateSsrfUrl } from '../utils/ssrfGuard'
 import type { WebhookEvent } from '../validators/webhook-validators'
@@ -33,7 +33,7 @@ async function sleep(ms: number): Promise<void> {
 
 function fullJitterDelay(attempt: number): number {
   const max = BASE_DELAY_MS * 2 ** (attempt - 1)
-  return Math.floor(Math.random() * max)
+  return fullJitterDelayMs(max)
 }
 
 function getSigningSecrets(sub: SubscriptionRow): string[] {
@@ -166,7 +166,7 @@ export async function deliverToSubscription(
   }
 
   const payload = JSON.stringify(payloadObj)
-  const deliveryId = crypto.randomUUID()
+  const deliveryId = randomUUID()
   const firstFailedAt = new Date()
 
   const delivery = await (db as any).webhookDelivery.create({

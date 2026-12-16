@@ -3,6 +3,7 @@ import type { Prisma } from '@prisma/client'
 import db from '../db'
 import { config } from '../config'
 import { logger } from '../utils/logger'
+import { fullJitterDelayMs } from '../utils/rng'
 import { alertingService } from '../services/alerting'
 import {
   sendTelegramMessage,
@@ -79,7 +80,7 @@ export class MessageDeliveryService {
     const base = config.messaging.baseDelayMs
     const max = config.messaging.maxDelayMs
     const exponential = Math.min(max, base * 2 ** Math.max(0, attempt - 1))
-    return Math.floor(Math.random() * exponential) + 50
+    return fullJitterDelayMs(exponential) + 50
   }
 
   /**
