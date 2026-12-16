@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { Request, Response, NextFunction } from 'express'
+import { Prisma } from '@prisma/client'
 import db from '../db'
 import { getRedisClient } from '../config/redis'
 import { logger } from '../utils/logger'
@@ -11,7 +12,10 @@ export interface IdempotencyOptions {
   ttlSeconds?: number
   /** Require Idempotency-Key header (money routes). */
   required?: boolean
-  /** Fail closed when Redis+DB both unavailable (money routes). */
+  /**
+   * Fail closed (503) when no lock can be taken: Redis is unreachable, or
+   * Redis is absent and the DB lock insert errors (money routes).
+   */
   failClosed?: boolean
 }
 
@@ -112,6 +116,62 @@ async function persistDbRecord(
   }
 }
 
+type DbLockResult = 'acquired' | 'in_flight' | 'error'
+
+function isUniqueViolation(err: unknown): boolean {
+  return (err as { code?: string } | null)?.code === 'P2002'
+}
+
+/**
+ * Take the per-key lock in the DB when Redis is absent (#913). The unique
+ * (userId, idempotencyKey) index makes the insert atomic, so only one of two
+ * concurrent requests can create the in_progress row; the other gets P2002.
+ * The row expires after LOCK_TTL_MS so a crashed handler cannot wedge the key;
+ * an expired row is reclaimed with a conditional update, which is also atomic.
+ */
+async function acquireDbLock(
+  userId: string,
+  key: string,
+  fingerprint: string
+): Promise<DbLockResult> {
+  const expiresAt = new Date(Date.now() + LOCK_TTL_MS)
+  try {
+    await prisma.idempotencyRecord.create({
+      data: {
+        userId,
+        idempotencyKey: key,
+        fingerprint,
+        status: 'in_progress',
+        expiresAt,
+      },
+    })
+    return 'acquired'
+  } catch (err) {
+    if (!isUniqueViolation(err)) {
+      logger.warn('[Idempotency] DB lock insert failed', { err })
+      return 'error'
+    }
+  }
+
+  try {
+    const { count } = await prisma.idempotencyRecord.updateMany({
+      where: { userId, idempotencyKey: key, expiresAt: { lte: new Date() } },
+      data: {
+        fingerprint,
+        status: 'in_progress',
+        statusCode: null,
+        responseBody: Prisma.DbNull,
+        completedAt: null,
+        expiresAt,
+      },
+    })
+    return count === 1 ? 'acquired' : 'in_flight'
+  } catch (err) {
+    logger.warn('[Idempotency] DB lock reclaim failed', { err })
+    return 'error'
+  }
+}
+
 /**
  * Stripe-style idempotency middleware (#375).
  *
@@ -206,10 +266,20 @@ export function idempotent(options: IdempotencyOptions = {}) {
           redisUnavailable = true
           logger.warn('[Idempotency] Redis lock failed', { err })
         }
-      } else if (failClosed) {
-        res.status(503).json({ error: 'Idempotency store unavailable' })
-        return
       } else {
+        const dbLock = await acquireDbLock(userId, idempotencyKey, fingerprint)
+        if (dbLock === 'in_flight') {
+          res.status(409).json({ error: 'idempotency_request_in_flight' })
+          return
+        }
+        if (dbLock === 'error') {
+          if (failClosed) {
+            res.status(503).json({ error: 'Idempotency store unavailable' })
+            return
+          }
+          next()
+          return
+        }
         lockAcquired = true
       }
 
