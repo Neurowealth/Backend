@@ -86,7 +86,11 @@ import {
   startCacheInvalidationSubscriber,
   stopCacheInvalidationSubscriber,
 } from './utils/user-cache-invalidation'
-import { validateStellarNetworkReady } from './config/readiness'
+import {
+  markNotReady,
+  markReady,
+  validateStellarNetworkReady,
+} from './config/readiness'
 import { API_ROUTES, EXTRA_MOUNTS } from './routes/registry'
 import {
   corsMiddleware,
@@ -572,13 +576,16 @@ async function gracefulShutdown(signal: string): Promise<void> {
     try {
       logger.info('[Shutdown] Stopping event listener...')
       stopEventListener()
+      markNotReady('eventListener')
 
       logger.info('[Shutdown] Stopping agent loop...')
       await stopAgentLoop()
+      markNotReady('agentLoop')
 
       logger.info('[Shutdown] Disconnecting Prisma...')
       const db = await import('./db').then((m) => m.default)
       await db.$disconnect()
+      markNotReady('database')
 
       // Flush Sentry queue before exiting so no error events are dropped
       logger.info('[Shutdown] Flushing Sentry event queue...')
@@ -654,10 +661,12 @@ async function initServices(): Promise<void> {
   try {
     await connectDb()
     serviceStatus.database = { ready: true }
+    markReady('database')
     logger.info('[Startup] Database connected ✓')
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
     serviceStatus.database = { ready: false, error: msg }
+    markNotReady('database')
     logger.error('[Startup] Database connection failed — cannot continue', {
       error: msg,
     })
@@ -668,10 +677,12 @@ async function initServices(): Promise<void> {
   try {
     await startEventListener()
     serviceStatus.eventListener = { ready: true }
+    markReady('eventListener')
     logger.info('[Startup] Stellar event listener started ✓')
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
     serviceStatus.eventListener = { ready: false, error: msg }
+    markNotReady('eventListener')
     logger.error('[Startup] Event listener failed to start — cannot continue', {
       error: msg,
     })
@@ -682,10 +693,12 @@ async function initServices(): Promise<void> {
   try {
     await startAgentLoop()
     serviceStatus.agentLoop = { ready: true }
+    markReady('agentLoop')
     logger.info('[Startup] Agent loop started ✓')
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
     serviceStatus.agentLoop = { ready: false, error: msg }
+    markNotReady('agentLoop')
     logger.error('[Startup] Agent loop failed to start — cannot continue', {
       error: msg,
     })

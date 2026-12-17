@@ -1431,7 +1431,7 @@ model ApprovalRequest {
   cancelledById  String?
   reason         String?
 
-  policy    ApprovalPolicy @relation(fields: [policyId], references: [id])
+  policy    ApprovalPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
   user      User           @relation("ApprovalRequestPrincipal", fields: [userId], references: [id], onDelete: Cascade)
   approvals Approval[]
 
