@@ -48,6 +48,17 @@ import {
   parseLimitOffsetParams,
   parsePageParam,
 } from '../utils/pagination'
+import {
+  createErasureRequest,
+  approveErasureRequest,
+  rejectErasureRequest,
+  executeErasure,
+  listErasureRequests,
+  previewErasure,
+  previewErasureRequest,
+  ErasureGuardError,
+} from '../compliance/privacyErasure'
+import { erasureRateLimiter } from '../middleware/rateLimiter'
 import { adminAuditExportQuerySchema } from '../validators/admin-audit-export'
 import { adminDlqInspectQuerySchema } from '../validators/admin-dlq-validators'
 import { validateFiatLimitPolicyLimits } from '../validators/fiat-limit-policy-validators'
@@ -2438,19 +2449,22 @@ router.post(
 )
 
 /**
- * POST /api/admin/erasure — erase user data per GDPR/CCPA right-to-erasure
- * Required scope: erasure:write
+ * POST /api/admin/erasure — GDPR/CCPA right-to-erasure endpoint (#873)
+ * Required scope: super
  *
- * Body: { userId: string, dryRun?: boolean }
+ * Direct execution without the dual-control workflow is disabled.
+ * - With `dryRun: true` and `userId`, returns a non-destructive preview via `previewErasure`.
+ * - For actual execution (`dryRun` omitted/false), callers MUST supply an already-approved
+ *   `requestId` and typed `confirm: "DELETE <userId>"`; execution delegates to `executeErasure`,
+ *   which enforces dual control, typed confirmation, compliance/loan holds, atomic request
+ *   status transitions, and session revocation.
  *
- * Trigger erasure job that walks erasurePolicies and applies DELETE/ANONYMIZE
- * per model while leaving IMMUTABLE tables (audit chain, outbox) untouched.
- *
- * dryRun mode reports what would be deleted/anonymized without writing.
+ * Body: { userId?: string, dryRun?: boolean, requestId?: string, confirm?: string }
  */
 router.post(
   '/erasure',
-  requireAdminScope('erasure:write'),
+  erasureRateLimiter,
+  requireAdminScope('super'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
@@ -2459,72 +2473,106 @@ router.post(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { userId, dryRun = false } = req.body as {
-        userId: string
+      const {
+        userId,
+        dryRun = false,
+        requestId,
+        confirm,
+      } = (req.body ?? {}) as {
+        userId?: string
         dryRun?: boolean
+        requestId?: string
+        confirm?: string
       }
 
-      if (!userId || typeof userId !== 'string') {
-        return res.status(400).json({
-          success: false,
-          error: 'userId is required and must be a string',
+      if (dryRun) {
+        if (!userId || typeof userId !== 'string') {
+          return res.status(400).json({
+            success: false,
+            error: 'userId is required and must be a string for dryRun',
+          })
+        }
+
+        const preview = await previewErasure(userId)
+
+        auditLog(req, res, 'ERASURE_DRY_RUN', 'success', {
+          userId,
+          dryRun: true,
+        })
+
+        return res.status(200).json({
+          success: true,
+          dryRun: true,
+          data: preview,
+          timestamp: new Date().toISOString(),
+          message: 'Dry-run complete — no data was modified',
         })
       }
 
-      let results
-      if (dryRun) {
-        results = await import('../jobs/erasureJob').then((m) =>
-          m.erasureJob(userId, true)
-        )
-      } else {
-        results = await import('../jobs/erasureJob').then((m) =>
-          m.erasureJob(userId, false)
-        )
+      if (!requestId || typeof requestId !== 'string') {
+        return res.status(400).json({
+          success: false,
+          error:
+            'Direct erasure without an approved request is disabled. Submit a request via POST /api/admin/erasure/requests, have a second super admin approve it, and execute with requestId and confirm: "DELETE <userId>".',
+        })
       }
 
-      auditLog(
-        req,
-        res,
-        'ERASURE_' + (dryRun ? 'DRY_RUN' : 'EXECUTE'),
-        'success',
-        {
-          userId,
-          dryRun,
-          modelCount: results.length,
-        }
-      )
+      if (typeof confirm !== 'string') {
+        return res.status(422).json({
+          success: false,
+          error:
+            'Typed confirmation is required. Send confirm: "DELETE <userId>".',
+        })
+      }
 
-      res.status(200).json({
+      const summary = await executeErasure(requestId, adminAuth.name, confirm)
+
+      const audited = await auditLog(req, res, 'EXECUTE_ERASURE', 'success', {
+        requestId,
+        summary,
+      })
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
+
+      return res.status(200).json({
         success: true,
-        data: {
-          userId,
-          dryRun,
-          results,
-          timestamp: new Date().toISOString(),
-        },
-        message: dryRun
-          ? 'Dry-run complete — no data was modified'
-          : 'Erasure operation complete — user data has been erased per policies',
+        dryRun: false,
+        data: summary,
+        timestamp: new Date().toISOString(),
+        message:
+          'Erasure operation complete — user data has been erased via approved workflow',
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error'
       logger.error('[Admin] Erasure operation failed', {
         error: message,
         userId: req.body?.userId,
+        requestId: req.body?.requestId,
       })
       auditLog(
         req,
         res,
-        'ERASURE_' + (req.body?.dryRun ? 'DRY_RUN' : 'EXECUTE'),
+        req.body?.dryRun ? 'ERASURE_DRY_RUN' : 'EXECUTE_ERASURE',
         'failure',
         {
           error: message,
           userId: req.body?.userId,
+          requestId: req.body?.requestId,
         }
       )
-      res
-        .status(500)
-        .json({ success: false, error: 'Erasure operation failed' })
+      return res
+        .status(error instanceof ErasureGuardError ? error.httpStatus : 500)
+        .json({
+          success: false,
+          error:
+            error instanceof ErasureGuardError
+              ? error.message
+              : 'Erasure operation failed',
+        })
     }
   }
 )
@@ -3615,18 +3663,6 @@ router.delete(
 )
 
 // ── Privacy Erasure Routes (#489) ───────────────────────────────────────────
-
-import {
-  createErasureRequest,
-  approveErasureRequest,
-  rejectErasureRequest,
-  executeErasure,
-  listErasureRequests,
-  previewErasure,
-  previewErasureRequest,
-  ErasureGuardError,
-} from '../compliance/privacyErasure'
-import { erasureRateLimiter } from '../middleware/rateLimiter'
 
 /**
  * GET /api/admin/erasure/requests
