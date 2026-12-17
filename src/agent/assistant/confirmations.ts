@@ -72,6 +72,7 @@ export function clearPendingToolConfirmation(
 /** Test seam. */
 export function clearAllPendingToolConfirmations(): void {
   store.clear()
+  executedCallIds.clear()
 }
 
 /**
@@ -85,10 +86,37 @@ export function clearAllPendingToolConfirmations(): void {
  */
 const executedCallIds = new Map<string, number>()
 
+/**
+ * Drop all executedCallIds entries whose TTL has elapsed (#905).
+ * Returns the number of evicted entries.
+ */
+export function sweepExpiredExecutedCallIds(now: number = Date.now()): number {
+  let evicted = 0
+  for (const [callId, expiresAt] of executedCallIds) {
+    if (now >= expiresAt) {
+      executedCallIds.delete(callId)
+      evicted++
+    }
+  }
+  return evicted
+}
+
+/** Current size of the executedCallIds map (for diagnostics and tests). */
+export function getExecutedCallIdsSize(): number {
+  return executedCallIds.size
+}
+
+const executedCallIdsSweepTimer = setInterval(
+  () => sweepExpiredExecutedCallIds(),
+  CONFIRMATION_TTL_MS
+)
+executedCallIdsSweepTimer.unref?.()
+
 export function markCallExecuted(
   callId: string,
   now: number = Date.now()
 ): void {
+  sweepExpiredExecutedCallIds(now)
   executedCallIds.set(callId, now + CONFIRMATION_TTL_MS)
 }
 

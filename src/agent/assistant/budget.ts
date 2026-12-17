@@ -20,6 +20,37 @@ interface WindowCounter {
 const perUserCounters = new Map<string, WindowCounter>()
 let globalCounter: WindowCounter = { tokens: 0, windowStartedAt: Date.now() }
 
+/**
+ * Drop all perUserCounters entries whose budget window has elapsed (#905).
+ * Returns the number of evicted entries.
+ */
+export function sweepExpiredPerUserCounters(now: number = Date.now()): number {
+  const windowMs = config.assistant.perUserBudgetWindowMs
+  let evicted = 0
+  for (const [userId, counter] of perUserCounters) {
+    if (now - counter.windowStartedAt >= windowMs) {
+      perUserCounters.delete(userId)
+      evicted++
+    }
+  }
+  return evicted
+}
+
+/** Current size of the perUserCounters map (for diagnostics and tests). */
+export function getPerUserCountersSize(): number {
+  return perUserCounters.size
+}
+
+const perUserCountersSweepIntervalMs = Math.max(
+  60_000,
+  config.assistant.perUserBudgetWindowMs || 60_000
+)
+const perUserCountersSweepTimer = setInterval(
+  () => sweepExpiredPerUserCounters(),
+  perUserCountersSweepIntervalMs
+)
+perUserCountersSweepTimer.unref?.()
+
 function rollWindow(
   counter: WindowCounter,
   windowMs: number,
@@ -65,6 +96,7 @@ export function checkBudget(
     now
   )
   if (rolled.tokens + estimatedTokens > config.assistant.perUserTokenBudget) {
+    sweepExpiredPerUserCounters(now)
     perUserCounters.set(userId, rolled)
     return { allowed: false, reason: 'per_user' }
   }
@@ -83,6 +115,7 @@ export function recordSpend(userId: string, tokens: number): void {
   )
   globalCounter.tokens += tokens
 
+  sweepExpiredPerUserCounters(now)
   const existing = perUserCounters.get(userId) ?? {
     tokens: 0,
     windowStartedAt: now,
