@@ -93,6 +93,75 @@ describe('exportAccountingData (#669)', () => {
     expect(mockDb.transaction.findMany).not.toHaveBeenCalled()
   })
 
+  // #924 — a date-only `to` must include the whole last day.
+  it('includes a 2025-12-31T15:00:00Z transaction for to=2025-12-31', async () => {
+    const lastDayRow = {
+      type: TransactionType.DEPOSIT,
+      amount: '40.00',
+      assetSymbol: 'USDC',
+      fee: '0.00',
+      createdAt: new Date('2025-12-31T15:00:00Z'),
+      protocolName: null,
+    }
+    mockDb.transaction.findMany.mockImplementation(async ({ where }: any) =>
+      [lastDayRow].filter((row) => {
+        const { gte, lt, lte } = where.createdAt
+        const t = row.createdAt.getTime()
+        if (gte && t < gte.getTime()) return false
+        if (lt && t >= lt.getTime()) return false
+        if (lte && t > lte.getTime()) return false
+        return true
+      })
+    )
+    const { toQbo } = jest.requireActual(
+      '../../../src/accounting/exporters/qbo'
+    )
+    exporters.toQbo.mockImplementation(toQbo)
+
+    const result = await exportAccountingData('user-1', {
+      format: 'qbo',
+      from: '2025-01-01',
+      to: '2025-12-31',
+    })
+
+    expect(result.success).toBe(true)
+    expect(result.rowCount).toBe(1)
+    const where = mockDb.transaction.findMany.mock.calls[0][0].where
+    expect(where.createdAt.lt).toEqual(new Date('2026-01-01T00:00:00.000Z'))
+    expect(where.createdAt.lte).toBeUndefined()
+    expect(result.filename).toContain('2025-01-01-2025-12-31')
+  })
+
+  it('keeps an inclusive lte bound when to has a time part', async () => {
+    exporters.toQbo.mockImplementation(
+      jest.requireActual('../../../src/accounting/exporters/qbo').toQbo
+    )
+
+    await exportAccountingData('user-1', {
+      format: 'qbo',
+      to: '2025-12-31T12:00:00Z',
+    })
+
+    const where = mockDb.transaction.findMany.mock.calls[0][0].where
+    expect(where.createdAt.lte).toEqual(new Date('2025-12-31T12:00:00Z'))
+    expect(where.createdAt.lt).toBeUndefined()
+  })
+
+  it('accepts from later on the same day as a date-only to', async () => {
+    exporters.toQbo.mockImplementation(
+      jest.requireActual('../../../src/accounting/exporters/qbo').toQbo
+    )
+
+    const result = await exportAccountingData('user-1', {
+      format: 'qbo',
+      from: '2025-12-31T10:00:00Z',
+      to: '2025-12-31',
+    })
+
+    expect(result.statusCode).not.toBe(400)
+    expect(mockDb.transaction.findMany).toHaveBeenCalled()
+  })
+
   it('succeeds for an empty period with a header-only file', async () => {
     mockDb.transaction.findMany.mockResolvedValue([])
     const { toQbo } = jest.requireActual(

@@ -75,6 +75,13 @@ do not sum to activation — this is the guard against dust self-referral
 farming. Activation pins `activationTxId` to the real, confirmed
 `Transaction` that satisfied it.
 
+The threshold is denominated in the reward asset (`REFERRAL_REWARD_ASSET`,
+USDC by default), not in whatever asset was deposited (#923). A deposit in
+the reward asset is compared at face value; a deposit in any other asset is
+converted into the reward asset through USD prices first. An asset with no
+price is treated as below the threshold, so a 10 XLM deposit leaves the
+conversion `PENDING` while a 10 USDC deposit activates it.
+
 ## Fraud/abuse review
 
 Before a qualifying deposit activates a conversion, `checkAndActivateOnDeposit`
@@ -139,7 +146,7 @@ Signup attribution is **not** a route — it is the `referralCode` field on
 
 | Env var | Default | Meaning |
 | --- | --- | --- |
-| `REFERRAL_MIN_ACTIVATION_DEPOSIT` | `10` | Min single deposit (asset units) to activate |
+| `REFERRAL_MIN_ACTIVATION_DEPOSIT` | `10` | Min single deposit to activate, in units of `REFERRAL_REWARD_ASSET` (unpriced assets never count) |
 | `REFERRAL_OWNER_REWARD` | `5` | Reward paid to the referrer (`0` disables) |
 | `REFERRAL_REFERRED_REWARD` | `5` | Reward paid to the referred user (`0` disables) |
 | `REFERRAL_REWARD_ASSET` | `USDC` | Asset the reward is paid in |

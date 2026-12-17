@@ -25,7 +25,10 @@ export const caProfile: TaxProfile = {
   displayName: 'Canada',
   taxYearFor,
   holdingPeriod: {
-    longTermThresholdDays: 0,
+    // The 50% inclusion rate applies from day one, so any holding period
+    // (including zero months) counts.
+    longTermThresholdMonths: 0,
+    longTermThresholdInclusive: true,
     longTermEffect: { kind: 'FLAT_DISCOUNT', discountPercent: 50 },
   },
   lossMatching: {

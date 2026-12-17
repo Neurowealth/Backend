@@ -21,6 +21,8 @@ tags:
     description: Portfolio performance and risk analytics
   - name: TwoFactorAuth
     description: TOTP-based two-factor authentication enrollment and login verification (#2FA)
+  - name: AccountRecovery
+    description: Guardian-based account access recovery with quorum, alerts, and a fixed 72-hour delay (#535)
   - name: Assistant
     description: |
       Tool-calling conversational assistant (#318). Replaces the rule-based
@@ -52,6 +54,8 @@ tags:
     description: Reconciled accounting exports for QBO and Xero (#669)
   - name: Net Worth
     description: Owner-private net worth and read-only external Stellar wallet links (#540)
+  - name: Notifications
+    description: Push device registration and notification channel preferences (#547, #762)
 
 # ─── Reusable components ──────────────────────────────────────────────────────
 components:
@@ -266,6 +270,8 @@ components:
           totalKnownUsd,
           platformValueUsd,
           externalKnownValueUsd,
+          staleKnownExternalValueUsd,
+          lastKnownTotalUsd,
           valuationComplete,
           unpricedExternalHoldingCount,
           staleWalletCount,
@@ -278,11 +284,25 @@ components:
           enum: [USD]
         totalKnownUsd:
           type: number
-          description: Known subtotal; not a complete total when valuationComplete is false.
+          description: |
+            Current known value: platformValueUsd + externalKnownValueUsd.
+            Excludes stale wallets (see staleKnownExternalValueUsd) and
+            unpriced assets, so it is not a complete total when
+            valuationComplete is false.
         platformValueUsd:
           type: number
         externalKnownValueUsd:
           type: number
+          description: Priced balances of external wallets that are not stale.
+        staleKnownExternalValueUsd:
+          type: number
+          description: |
+            Priced balances of stale external wallets (failed or overdue
+            sync), as of each wallet's lastSyncedAt. Not included in
+            totalKnownUsd.
+        lastKnownTotalUsd:
+          type: number
+          description: totalKnownUsd + staleKnownExternalValueUsd, i.e. the total using last-known values for stale wallets.
         valuationComplete:
           type: boolean
         unpricedExternalHoldingCount:
@@ -2779,6 +2799,156 @@ paths:
         '401':
           description: Invalid or expired challenge token.
 
+  # ── Guardian-based account recovery (#535) ──────────────────────────────────
+
+  /recovery/guardians:
+    get:
+      operationId: listRecoveryGuardians
+      summary: List configured guardians and pending invitations
+      tags: [AccountRecovery]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Guardian policy and invitations }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      operationId: configureRecoveryGuardians
+      summary: Nominate platform users as recovery guardians
+      description: Requires 3 to 5 distinct users with verified email. Each guardian must accept explicitly. Quorum must be at least 2; the 72-hour recovery delay is fixed.
+      tags: [AccountRecovery]
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [guardianUserIds, requiredApprovals]
+              properties:
+                guardianUserIds:
+                  type: array
+                  minItems: 3
+                  maxItems: 5
+                  uniqueItems: true
+                  items: { type: string, format: uuid }
+                requiredApprovals:
+                  type: integer
+                  minimum: 2
+                  maximum: 5
+      responses:
+        '201': { description: Invitations created; nominations are not active until accepted }
+        '400': { description: Invalid guardian list or quorum }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { description: Verified owner email required or an active request prevents policy changes }
+
+  /recovery/guardians/{id}/accept:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: acceptRecoveryGuardianInvitation
+      summary: Explicitly accept a guardian invitation
+      tags: [AccountRecovery]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Invitation accepted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Invitation not found for the authenticated guardian }
+
+  /recovery/initiate:
+    post:
+      operationId: initiateAccountRecovery
+      summary: Start a guardian-approved wallet identity recovery
+      description: Public because the claimant may be locked out. Notifies the account's verified email and all accepted guardians immediately. Completion requires quorum and the fixed 72-hour delay.
+      tags: [AccountRecovery]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentWalletAddress, newWalletAddress]
+              properties:
+                currentWalletAddress: { type: string, description: Stellar public key currently associated with the account }
+                newWalletAddress: { type: string, description: Claimant's new Stellar public key }
+      responses:
+        '202':
+          description: Recovery request opened; guardians must independently approve
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requestId, status, recoveryDelayHours]
+                properties:
+                  requestId: { type: string, format: uuid }
+                  status: { type: string, enum: [PENDING] }
+                  recoveryDelayHours: { type: integer, enum: [72] }
+        '400': { description: Invalid Stellar public key or identical new and current wallet }
+        '404': { description: Recovery is unavailable for this account }
+        '409':
+          description: Recovery requires a verified contact, accepted guardians, and an eligible account state.
+
+  /recovery/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getAccountRecoveryRequest
+      summary: Get recovery status as the owner or an accepted guardian
+      tags: [AccountRecovery]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Request status, quorum progress, and scheduled completion.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Recovery request not found or not visible to caller }
+
+  /recovery/{id}/approve:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: approveAccountRecovery
+      summary: Record one explicit approval from an accepted guardian
+      tags: [AccountRecovery]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Approval recorded; reaching quorum starts the 72-hour cooling-off period }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Request is not pending or caller is not an accepted guardian }
+
+  /recovery/{id}/cancel:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: cancelAccountRecovery
+      summary: Immediately cancel a pending or cooling-off recovery as the account owner
+      tags: [AccountRecovery]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Recovery cancelled without requiring guardian approval }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Active recovery request not found for the authenticated owner }
+
+  /recovery/{id}/cancel-email:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: cancelAccountRecoveryByEmailToken
+      summary: Cancel recovery using the one-time token sent to the registered email
+      description: Public endpoint. The token is single-use, expires no later than the maximum cooling-off interval, and is stored only as a hash.
+      tags: [AccountRecovery]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string, minLength: 32, maxLength: 128 }
+      responses:
+        '200': { description: Recovery cancelled without guardian approval }
+        '404': { description: Invalid token or no active recovery request }
+
   # ── Assistant endpoints (#318) ────────────────────────────────────────────────
 
   /assistant/chat:
@@ -4799,6 +4969,104 @@ paths:
         '404':
           description: External wallet not found for the caller.
 
+  /portfolio/{userId}/tax-report:
+    get:
+      operationId: getTaxReport
+      summary: Realized gain/loss report for one tax year
+      description: |
+        Realized gains from confirmed withdrawals, under the user's
+        `taxJurisdiction` and `accountingMethod`. See docs/TAX_REPORT.md.
+
+        **Tax years are per jurisdiction and are not always calendar years.**
+        Select the period with exactly one of:
+
+        - `taxYear`, the canonical label, checked against the user's
+          jurisdiction: `2025` for US, DE and CA (1 Jan to 31 Dec), and
+          `2025-26` for UK (6 Apr 2025 to 5 Apr 2026) and AU (1 Jul 2025 to
+          30 Jun 2026). A bare `2025` is rejected for UK/AU because it could
+          mean either tax year touching 2025.
+        - `year`, the calendar year the tax year **starts** in. For UK/AU,
+          `year=2025` means `2025-26`.
+
+        The response always returns the canonical period as `taxYearLabel`,
+        `taxYearStart` (inclusive) and `taxYearEnd` (exclusive), plus a
+        `caveats.taxYearNote` sentence. All boundaries are UTC.
+      tags: [Portfolio]
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: userId
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - in: query
+          name: taxYear
+          description: Canonical tax-year label; `YYYY` or `YYYY-YY` depending on jurisdiction.
+          schema:
+            type: string
+            pattern: '^\d{4}(-\d{2})?$'
+            example: 2025-26
+        - in: query
+          name: year
+          description: Calendar year the jurisdiction's tax year starts in (2000-2100).
+          schema:
+            type: integer
+            minimum: 2000
+            maximum: 2100
+        - in: query
+          name: format
+          schema:
+            type: string
+            enum: [json, csv]
+            default: json
+        - in: query
+          name: method
+          description: Optional confirmation that the account uses this accounting method.
+          schema:
+            type: string
+            enum: [FIFO, LIFO, HIFO, SPECIFIC_ID]
+      responses:
+        '200':
+          description: |
+            The report as JSON, or with `format=csv` a
+            `tax-report-<taxYearLabel>.csv` attachment.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  year:
+                    type: integer
+                    description: Calendar year the tax year starts in.
+                  jurisdiction:
+                    type: string
+                    enum: [US, UK, DE, AU, CA]
+                  taxYearLabel:
+                    type: string
+                    example: 2025-26
+                  taxYearStart:
+                    type: string
+                    format: date-time
+                    description: Inclusive UTC start.
+                  taxYearEnd:
+                    type: string
+                    format: date-time
+                    description: Exclusive UTC end.
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: |
+            Validation failed (neither or both of `year`/`taxYear`), the
+            `taxYear` label is not valid for the user's jurisdiction, or
+            `method` does not match the account.
+        '401':
+          description: Missing/invalid bearer token.
+        '404':
+          description: User not found.
+
   /portfolio/goals:
     post:
       operationId: createSavingsGoal
@@ -5141,6 +5409,7 @@ paths:
     post:
       tags:
         - KYC
+      security: []
       operationId: kycProviderWebhook
       summary: Signature-verified provider KYC callback setting KycProfile.tier (#362)
       parameters:
@@ -5225,3 +5494,310 @@ paths:
           description: Missing reviewNote or invalid tier
         '401':
           description: Admin authentication required
+  /admin/impersonation:
+    post:
+      tags:
+        - Admin
+      operationId: adminStartImpersonation
+      summary: Start a read-only audited admin impersonation session (#548, #762)
+      security:
+        - adminAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetUserId]
+              properties:
+                targetUserId:
+                  type: string
+                reason:
+                  type: string
+      responses:
+        '200':
+          description: Impersonation session started
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  token:
+                    type: string
+                  sessionId:
+                    type: string
+        '400':
+          description: Missing targetUserId or invalid request
+        '401':
+          description: Admin authentication required
+        '403':
+          description: Insufficient admin scope (requires admin:impersonate)
+        '404':
+          description: Target user not found
+    delete:
+      tags:
+        - Admin
+      operationId: adminEndImpersonation
+      summary: End an active admin impersonation session by body or query sessionId (#548, #762)
+      security:
+        - adminAuth: []
+      parameters:
+        - name: sessionId
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sessionId:
+                  type: string
+      responses:
+        '200':
+          description: Impersonation session revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  status:
+                    type: string
+                    example: revoked
+        '400':
+          description: Missing or invalid sessionId
+        '401':
+          description: Admin authentication required
+        '403':
+          description: Insufficient admin scope (requires admin:impersonate)
+  /admin/impersonation/{sessionId}:
+    delete:
+      tags:
+        - Admin
+      operationId: adminEndImpersonationById
+      summary: End an active admin impersonation session by path sessionId (#548, #762)
+      security:
+        - adminAuth: []
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Impersonation session revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  status:
+                    type: string
+                    example: revoked
+        '400':
+          description: Invalid sessionId or failed to revoke session
+        '401':
+          description: Admin authentication required
+        '403':
+          description: Insufficient admin scope (requires admin:impersonate)
+  /notifications/push/devices:
+    post:
+      tags:
+        - Notifications
+      operationId: registerPushDevice
+      summary: Register a push notification device token (#547, #762)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, platform]
+              properties:
+                token:
+                  type: string
+                platform:
+                  type: string
+                  enum: [ios, android, web]
+                deviceName:
+                  type: string
+      responses:
+        '200':
+          description: Push device token registered
+        '400':
+          description: Invalid push device payload
+        '401':
+          description: Authentication required
+        '403':
+          description: Impersonation sessions cannot register push devices
+    delete:
+      tags:
+        - Notifications
+      operationId: deregisterPushDevice
+      summary: Deregister a push notification device token via body or query (#547, #762)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: token
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: Push device token deregistered
+        '400':
+          description: Device token required or invalid
+        '401':
+          description: Authentication required
+        '403':
+          description: Impersonation sessions cannot deregister push devices
+        '404':
+          description: Device token not found
+  /notifications/push/devices/{token}:
+    delete:
+      tags:
+        - Notifications
+      operationId: deregisterPushDeviceByToken
+      summary: Deregister a push notification device token by path parameter (#547, #762)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Push device token deregistered
+        '400':
+          description: Invalid device token
+        '401':
+          description: Authentication required
+        '403':
+          description: Impersonation sessions cannot deregister push devices
+        '404':
+          description: Device token not found
+  /portfolio/accounting-export:
+    get:
+      tags:
+        - Portfolio
+        - Accounting
+      operationId: exportPortfolioAccountingData
+      summary: Download a reconciled QuickBooks Online or Xero CSV export from portfolio (#549, #762)
+      description: |
+        Accounting export download mounted under the portfolio router and gated
+        by the portfolio:read API key scope. Returns the file only when parsed
+        totals match the ledger for the requested period.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: format
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [qbo, xero-csv]
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Reconciled CSV attachment
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: private, no-store, max-age=0
+            X-Export-Row-Count:
+              schema:
+                type: integer
+            X-Export-Checksum:
+              schema:
+                type: string
+            X-Export-Reconciled:
+              schema:
+                type: string
+                example: 'true'
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: Invalid format or date range
+        '401':
+          description: Authentication required
+        '403':
+          description: Insufficient API key scope (requires portfolio:read)
+        '422':
+          description: Reconciliation mismatch against ledger totals
+  /sessions/challenge:
+    post:
+      tags:
+        - Auth
+      operationId: issueSessionStepUpChallenge
+      summary: Issue a purpose-bound step-up wallet signature challenge (#761)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                stellarPubKey:
+                  type: string
+                purpose:
+                  type: string
+                  default: step-up
+      responses:
+        '200':
+          description: Step-up challenge nonce issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nonce:
+                    type: string
+                  expiresAt:
+                    type: string
+                    format: date-time
+                  purpose:
+                    type: string
+        '400':
+          description: Missing stellarPubKey or invalid challenge request
+        '401':
+          description: Authentication required

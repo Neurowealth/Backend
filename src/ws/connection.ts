@@ -46,7 +46,11 @@ import type {
   UserEventTopic,
 } from '../events/types'
 import { clientMessageSchema, type ClientMessage } from './protocol'
-import { verifySessionToken, type AuthenticatedHandshake } from './auth'
+import {
+  verifyDelegatedStreamAccess,
+  verifySessionToken,
+  type AuthenticatedHandshake,
+} from './auth'
 
 /** Close codes. 1000/1001 are RFC 6455; 44xx are this application's. */
 export const WS_CLOSE = {
@@ -234,6 +238,44 @@ export class StreamConnection {
             })
             this.sendError('unauthorized', result.message)
             this.close(WS_CLOSE.AUTH_REVOKED, 'Session revoked')
+            return
+          }
+
+          if (this.auth.delegated) {
+            const grant = await verifyDelegatedStreamAccess(
+              this.auth.viewerUserId,
+              this.auth.streamUserId
+            )
+            if (!grant.ok) {
+              logger.info(
+                '[WS] Delegated grant no longer valid — closing socket',
+                {
+                  viewerUserId: this.auth.viewerUserId,
+                  streamUserId: this.auth.streamUserId,
+                  reason: grant.message,
+                }
+              )
+              this.sendError('forbidden', grant.message)
+              this.close(WS_CLOSE.FORBIDDEN, grant.message)
+              return
+            }
+
+            const removedTopics = this.auth.allowedTopics.filter(
+              (topic) => !grant.allowedTopics.includes(topic)
+            )
+            if (removedTopics.length > 0) {
+              const message = 'Sub-account permissions changed'
+              logger.info(
+                '[WS] Delegated permissions narrowed — closing socket',
+                {
+                  viewerUserId: this.auth.viewerUserId,
+                  streamUserId: this.auth.streamUserId,
+                  removedTopics,
+                }
+              )
+              this.sendError('forbidden', message)
+              this.close(WS_CLOSE.FORBIDDEN, message)
+            }
           }
         } catch (error) {
           // A transient database blip must not disconnect a healthy client.
@@ -392,7 +434,9 @@ export class StreamConnection {
         error: error instanceof Error ? error.message : String(error),
       })
       this.sendError('internal', 'Could not read the event stream')
-      this.state = 'live'
+      // #838 — never leave `replaying` with buffered live events and no
+      // resumable marker. No replay event was emitted, so afterSeq is safe.
+      this.abortReplayWithGap(afterSeq, currentSeq, oldest)
       return
     }
 
@@ -461,7 +505,9 @@ export class StreamConnection {
         error: error instanceof Error ? error.message : String(error),
       })
       this.sendError('internal', 'Replay failed')
-      this.state = 'live'
+      // #838 — `cursor` is the last seq actually delivered. Going live here
+      // would silently drop everything buffered while the replay query ran.
+      this.abortReplayWithGap(cursor, currentSeq, oldest)
       return
     }
 
@@ -622,8 +668,48 @@ export class StreamConnection {
     this.emitGap(reason, this.lastSentSeq, this.lastSentSeq, null, false)
   }
 
+  /**
+   * #838 — abort a failed replay with an explicit, resumable gap.
+   *
+   * The durable stream still holds every event past `afterSeq`, including any
+   * live events that arrived while the replay query was in flight. Dropping
+   * the local buffer and moving to `gapped` marks them recoverable instead of
+   * silently switching to live and losing them. `afterSeq` is always a cursor
+   * this connection has already delivered (or the client's original cursor),
+   * so a later `resume` is safe even when the replay died mid-page.
+   */
+  private abortReplayWithGap(
+    afterSeq: number,
+    currentSeq: number,
+    oldestAvailableSeq: number | null
+  ): void {
+    const alreadyGapped = this.state === 'gapped'
+    const buffered = this.liveBuffer.length
+    this.state = 'gapped'
+    this.liveBuffer = []
+    this.lastSentSeq = afterSeq
+
+    logger.warn('[WS] Replay aborted — buffered live events left for resume', {
+      streamUserId: this.auth.streamUserId,
+      afterSeq: this.lastSentSeq,
+      buffered,
+    })
+
+    // A backpressure gap emitted during the replay already carries a safe
+    // (earlier) cursor; avoid a second, redundant gap frame in that case.
+    if (!alreadyGapped) {
+      this.emitGap(
+        'replay_failed',
+        this.lastSentSeq,
+        currentSeq,
+        oldestAvailableSeq,
+        false
+      )
+    }
+  }
+
   private emitGap(
-    reason: 'retention' | 'backpressure' | 'unknown_stream',
+    reason: 'retention' | 'backpressure' | 'unknown_stream' | 'replay_failed',
     afterSeq: number | null,
     currentSeq: number,
     oldestAvailableSeq: number | null,

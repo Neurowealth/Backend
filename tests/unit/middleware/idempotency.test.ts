@@ -17,6 +17,8 @@ jest.mock('../../../src/db', () => ({
     idempotencyRecord: {
       findUnique: jest.fn().mockResolvedValue(null),
       upsert: jest.fn().mockResolvedValue({}),
+      create: jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 0 }),
     },
   },
 }))
@@ -35,6 +37,10 @@ describe('Idempotency middleware (#375, #483)', () => {
     ;(getRedisClient as jest.Mock).mockReturnValue(mockRedis)
     ;(db.idempotencyRecord.findUnique as jest.Mock).mockResolvedValue(null)
     ;(db.idempotencyRecord.upsert as jest.Mock).mockResolvedValue({})
+    ;(db.idempotencyRecord.create as jest.Mock).mockResolvedValue({})
+    ;(db.idempotencyRecord.updateMany as jest.Mock).mockResolvedValue({
+      count: 0,
+    })
 
     req = {
       method: 'POST',
@@ -204,17 +210,136 @@ describe('Idempotency middleware (#375, #483)', () => {
     )
   })
 
-  it('returns 503 when failClosed and no redis', async () => {
-    ;(getRedisClient as jest.Mock).mockReturnValue(null)
-    await idempotent({ required: true, failClosed: true })(
-      req as Request,
-      res as Response,
-      next
-    )
-    expect(res.status).toHaveBeenCalledWith(503)
-    expect(res.json).toHaveBeenCalledWith({
-      error: 'Idempotency store unavailable',
+  describe('without Redis (#913)', () => {
+    beforeEach(() => {
+      ;(getRedisClient as jest.Mock).mockReturnValue(null)
     })
+
+    it('takes an in_progress DB lock and runs the handler on a failClosed route', async () => {
+      await idempotent({ required: true, failClosed: true })(
+        req as Request,
+        res as Response,
+        next
+      )
+      expect(db.idempotencyRecord.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          userId: 'user-1',
+          idempotencyKey: 'key-abc',
+          status: 'in_progress',
+        }),
+      })
+      expect(next).toHaveBeenCalled()
+      expect(res.status).not.toHaveBeenCalled()
+    })
+
+    it('returns 409 when the DB lock insert hits the unique index', async () => {
+      ;(db.idempotencyRecord.create as jest.Mock).mockRejectedValue(
+        Object.assign(new Error('unique'), { code: 'P2002' })
+      )
+      await idempotent({ required: true, failClosed: true })(
+        req as Request,
+        res as Response,
+        next
+      )
+      expect(next).not.toHaveBeenCalled()
+      expect(res.status).toHaveBeenCalledWith(409)
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'idempotency_request_in_flight',
+      })
+    })
+
+    it('reclaims an expired lock row', async () => {
+      ;(db.idempotencyRecord.create as jest.Mock).mockRejectedValue(
+        Object.assign(new Error('unique'), { code: 'P2002' })
+      )
+      ;(db.idempotencyRecord.updateMany as jest.Mock).mockResolvedValue({
+        count: 1,
+      })
+      await idempotent({ required: true, failClosed: true })(
+        req as Request,
+        res as Response,
+        next
+      )
+      expect(db.idempotencyRecord.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            userId: 'user-1',
+            idempotencyKey: 'key-abc',
+            expiresAt: { lte: expect.any(Date) },
+          }),
+        })
+      )
+      expect(next).toHaveBeenCalled()
+    })
+
+    it('returns 503 on a failClosed route when the DB lock insert errors', async () => {
+      ;(db.idempotencyRecord.create as jest.Mock).mockRejectedValue(
+        new Error('db down')
+      )
+      await idempotent({ required: true, failClosed: true })(
+        req as Request,
+        res as Response,
+        next
+      )
+      expect(next).not.toHaveBeenCalled()
+      expect(res.status).toHaveBeenCalledWith(503)
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Idempotency store unavailable',
+      })
+    })
+
+    it('fails open on a non-failClosed route when the DB lock insert errors', async () => {
+      ;(db.idempotencyRecord.create as jest.Mock).mockRejectedValue(
+        new Error('db down')
+      )
+      await idempotent()(req as Request, res as Response, next)
+      expect(next).toHaveBeenCalled()
+    })
+  })
+
+  it('returns 503 without an unhandled rejection when Redis fails (failClosed)', async () => {
+    const unhandled = jest.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      mockRedis.get.mockRejectedValue(new Error('redis down'))
+      mockRedis.set.mockRejectedValue(new Error('redis down'))
+
+      await idempotent({ required: true, failClosed: true })(
+        req as Request,
+        res as Response,
+        next
+      )
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(res.status).toHaveBeenCalledWith(503)
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'idempotency_store_unavailable',
+      })
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
+  it('fails open on Redis failures when failClosed is not set', async () => {
+    const unhandled = jest.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      mockRedis.get.mockRejectedValue(new Error('redis down'))
+      mockRedis.set.mockRejectedValue(new Error('redis down'))
+
+      await idempotent({ required: true })(
+        req as Request,
+        res as Response,
+        next
+      )
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(next).toHaveBeenCalled()
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
   })
 
   describe('canonicalizeBody', () => {

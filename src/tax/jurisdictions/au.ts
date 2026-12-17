@@ -28,7 +28,9 @@ export const auProfile: TaxProfile = {
   displayName: 'Australia',
   taxYearFor,
   holdingPeriod: {
-    longTermThresholdDays: 365,
+    // "12 months or more": exactly 12 calendar months qualifies.
+    longTermThresholdMonths: 12,
+    longTermThresholdInclusive: true,
     longTermEffect: { kind: 'FLAT_DISCOUNT', discountPercent: 50 },
   },
   lossMatching: {

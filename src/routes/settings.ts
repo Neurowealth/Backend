@@ -1,7 +1,8 @@
 /**
  * User settings API (#534).
  *
- * PUT /api/v1/settings — update user preferences (displayCurrency).
+ * PUT /api/v1/settings — update user preferences (displayCurrency, public
+ * referral leaderboard opt-in).
  */
 
 import { Router, Request, Response } from 'express'
@@ -17,6 +18,9 @@ const router = Router()
 
 const updateSettingsSchema = z.object({
   displayCurrency: z.string().min(3).max(3).optional(),
+  // #908 — explicit opt-in for showing the display name on the public
+  // referral leaderboard.
+  showOnReferralLeaderboard: z.boolean().optional(),
 })
 
 router.put(
@@ -25,7 +29,10 @@ router.put(
   validate({ body: updateSettingsSchema, errorMessage: 'Validation error' }),
   async (req: Request, res: Response) => {
     try {
-      const { displayCurrency } = req.body as { displayCurrency?: string }
+      const { displayCurrency, showOnReferralLeaderboard } = req.body as {
+        displayCurrency?: string
+        showOnReferralLeaderboard?: boolean
+      }
 
       if (displayCurrency && !isCurrencySupported(displayCurrency)) {
         return sendError(res, 400, `Unsupported currency: ${displayCurrency}`)
@@ -35,12 +42,16 @@ router.put(
         where: { id: req.auth!.userId },
         data: {
           ...(displayCurrency && { displayCurrency }),
+          ...(showOnReferralLeaderboard !== undefined && {
+            showOnReferralLeaderboard,
+          }),
         },
       })
 
       return res.json({
         userId: updated.id,
         displayCurrency: updated.displayCurrency,
+        showOnReferralLeaderboard: updated.showOnReferralLeaderboard,
       })
     } catch (err) {
       logger.error('[Settings] Update failed', {

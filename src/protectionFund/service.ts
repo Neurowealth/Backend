@@ -7,6 +7,7 @@
  */
 
 import { Prisma } from '@prisma/client'
+import { StrKey } from '@stellar/stellar-sdk'
 import { db } from '../db'
 import { config } from '../config/env'
 import { logger } from '../utils/logger'
@@ -202,6 +203,12 @@ export async function reviewCoverageEvent(
   if (!event) throw new Error('Coverage event not found')
   if (event.status !== 'PENDING_REVIEW')
     throw new Error(`Event is not pending review (status: ${event.status})`)
+  // #758 — dual-review: the admin who declared the event cannot review it.
+  // The route maps this to 403.
+  if (event.declaredBy === reviewedBy)
+    throw new Error(
+      'Reviewer must be a different admin than the declarer'
+    )
 
   const updated = await db.coverageEvent.update({
     where: { id: eventId },
@@ -236,54 +243,81 @@ export async function computeClaimsForEvent(eventId: string) {
     include: { transactions: true },
   })
 
-  const claims: ClaimResult[] = []
-  const fundBalance = await getFundBalance()
-  let remainingFund = fundBalance.amount
+  // Serialize all allocations against this fund. The balance itself is not
+  // debited until an on-chain payout confirms, so PENDING claims are the
+  // reserve that prevents separately approved events from overcommitting it.
+  const claims = await db.$transaction(async (tx) => {
+    const assetSymbol = config.protectionFund.defaultAssetSymbol
+    await tx.$queryRaw`
+      SELECT id
+      FROM protection_fund_balances
+      WHERE "assetSymbol" = ${assetSymbol}
+      FOR UPDATE
+    `
 
-  for (const position of positions) {
-    const holdDuration = lossStart.getTime() - position.openedAt.getTime()
-    if (holdDuration < terms.minHoldDurationMs) continue
+    const [fundBalance, pendingClaims] = await Promise.all([
+      tx.protectionFundBalance.findUnique({
+        where: { assetSymbol },
+        select: { amount: true },
+      }),
+      tx.coverageClaim.aggregate({
+        where: { status: 'PENDING' },
+        _sum: { payoutAmount: true },
+      }),
+    ])
+    let remainingFund = new Prisma.Decimal(fundBalance?.amount ?? 0)
+      .minus(pendingClaims._sum.payoutAmount ?? 0)
+      .toNumber()
+    remainingFund = Math.max(0, remainingFund)
+    const computedClaims: ClaimResult[] = []
 
-    const loss = computePositionLoss(position, lossStart, lossEnd)
-    if (loss <= 0) continue
+    for (const position of positions) {
+      const holdDuration = lossStart.getTime() - position.openedAt.getTime()
+      if (holdDuration < terms.minHoldDurationMs) continue
 
-    const netLoss = loss
-    const cappedLoss = Math.min(netLoss, terms.perUserCoverageCap)
-    const payoutAmount = Math.min(cappedLoss, remainingFund)
-    const coverageType =
-      payoutAmount >= cappedLoss
-        ? 'FULL'
-        : payoutAmount > 0
-          ? 'PRORATED'
-          : 'ZERO'
+      const loss = computePositionLoss(position, lossStart, lossEnd)
+      if (loss <= 0) continue
 
-    const claim = await db.coverageClaim.create({
-      data: {
-        eventId,
+      const netLoss = loss
+      const cappedLoss = Math.min(netLoss, terms.perUserCoverageCap)
+      const payoutAmount = Math.min(cappedLoss, remainingFund)
+      const coverageType =
+        payoutAmount >= cappedLoss
+          ? 'FULL'
+          : payoutAmount > 0
+            ? 'PRORATED'
+            : 'ZERO'
+
+      const claim = await tx.coverageClaim.create({
+        data: {
+          eventId,
+          userId: position.userId,
+          positionId: position.id,
+          actualLoss: new Prisma.Decimal(loss),
+          netLoss: new Prisma.Decimal(netLoss),
+          payoutAmount: new Prisma.Decimal(payoutAmount),
+          coverageType,
+          status: payoutAmount > 0 ? 'PENDING' : 'REJECTED',
+        },
+      })
+
+      computedClaims.push({
+        claimId: claim.id,
         userId: position.userId,
         positionId: position.id,
-        actualLoss: new Prisma.Decimal(loss),
-        netLoss: new Prisma.Decimal(netLoss),
-        payoutAmount: new Prisma.Decimal(payoutAmount),
+        actualLoss: loss,
+        netLoss,
+        payoutAmount,
         coverageType,
-        status: payoutAmount > 0 ? 'PENDING' : 'REJECTED',
-      },
-    })
+        status: claim.status as 'PENDING' | 'PAID' | 'REJECTED',
+      })
 
-    claims.push({
-      claimId: claim.id,
-      userId: position.userId,
-      positionId: position.id,
-      actualLoss: loss,
-      netLoss,
-      payoutAmount,
-      coverageType,
-      status: claim.status as 'PENDING' | 'PAID' | 'REJECTED',
-    })
+      remainingFund -= payoutAmount
+      if (remainingFund <= 0) break
+    }
 
-    remainingFund -= payoutAmount
-    if (remainingFund <= 0) break
-  }
+    return computedClaims
+  })
 
   logger.info(
     `[ProtectionFund] Computed ${claims.length} claims for event ${eventId}`
@@ -296,24 +330,31 @@ function computePositionLoss(
   lossStart: Date,
   lossEnd: Date
 ): number {
-  const relevantTxs = position.transactions.filter((tx: any) => {
-    const txDate = new Date(tx.createdAt)
-    return txDate >= lossStart && txDate <= lossEnd
-  })
+  let basisAtStart = 0
+  let inWindowNet = 0
 
-  let totalDeposited = 0
-  let totalWithdrawn = 0
-  for (const tx of relevantTxs) {
-    if (tx.type === 'DEPOSIT' || tx.type === 'INBOUND_TRANSFER') {
-      totalDeposited += Number(tx.amount)
-    } else if (tx.type === 'WITHDRAWAL') {
-      totalWithdrawn += Number(tx.amount)
+  for (const tx of position.transactions) {
+    const txDate = new Date(tx.createdAt)
+    if (txDate > lossEnd) continue
+
+    const amount = Number(tx.amount)
+    const delta =
+      tx.type === 'DEPOSIT' || tx.type === 'INBOUND_TRANSFER'
+        ? amount
+        : tx.type === 'WITHDRAWAL'
+          ? -amount
+          : 0
+
+    if (txDate <= lossStart) {
+      basisAtStart += delta
+    } else {
+      inWindowNet += delta
     }
   }
 
-  const netDeposited = totalDeposited - totalWithdrawn
+  const netBasis = Math.max(0, basisAtStart + inWindowNet)
   const currentValue = Number(position.currentValue)
-  const loss = Math.max(0, netDeposited - currentValue)
+  const loss = Math.max(0, netBasis - currentValue)
 
   return loss
 }
@@ -321,32 +362,43 @@ function computePositionLoss(
 // ─── Payout ─────────────────────────────────────────────────────────────────
 
 export async function executePayout(claimId: string) {
-  return db.$transaction(async (tx) => {
-    const claim = await tx.coverageClaim.findUnique({
-      where: { id: claimId },
-      include: { event: true },
-    })
-    if (!claim) throw new Error('Claim not found')
-    if (claim.status !== 'PENDING')
-      throw new Error(`Claim is not pending (status: ${claim.status})`)
-    if (claim.payoutAmount.lte(0)) throw new Error('Claim has zero payout')
-    const user = await tx.user.findUnique({
-      where: { id: claim.userId },
-      select: { walletAddress: true },
-    })
-    if (!user?.walletAddress)
-      throw new Error(`User ${claim.userId} has no wallet address`)
+  const claim = await db.coverageClaim.findUnique({
+    where: { id: claimId },
+    include: { event: true },
+  })
+  if (!claim) throw new Error('Claim not found')
+  if (claim.status !== 'PENDING')
+    throw new Error(`Claim is not pending (status: ${claim.status})`)
+  if (claim.payoutAmount.lte(0)) throw new Error('Claim has zero payout')
+  const user = await db.user.findUnique({
+    where: { id: claim.userId },
+    select: { walletAddress: true },
+  })
+  if (!user?.walletAddress)
+    throw new Error(`User ${claim.userId} has no wallet address`)
+  // The payout is sent to exactly this address (#825), so refuse to queue
+  // one that could never be delivered.
+  if (!StrKey.isValidEd25519PublicKey(user.walletAddress))
+    throw new Error(
+      `User ${claim.userId} wallet address is not a valid Stellar public key`
+    )
 
-    // Compare-and-set claim: exactly one concurrent caller moves PENDING to
-    // PAYOUT_QUEUED. A loser (or a repeat POST) throws and rolls the whole
-    // transaction back, so the fund can only ever be debited once.
-    const claimed = await tx.coverageClaim.updateMany({
-      where: { id: claimId, status: 'PENDING' },
-      data: { status: 'PAYOUT_QUEUED' },
-    })
-    if (claimed.count !== 1) {
-      throw new Error(`Claim is not pending (status: ${claim.status})`)
-    }
+  const outboxOp = await enqueueOutboxOp(db, {
+    userId: claim.userId,
+    kind: 'WITHDRAW',
+    actor: 'SYSTEM',
+    idempotencyKey: `PROTECTION_FUND_PAYOUT:${claimId}`,
+    payload: {
+      method: 'protection_fund_payout',
+      userId: claim.userId,
+      userAddress: user.walletAddress,
+      amount: Number(claim.payoutAmount),
+      assetSymbol: 'USDC',
+      claimId,
+      eventId: claim.eventId,
+    },
+    priority: 'CRITICAL',
+  })
 
     const assetSymbol = config.protectionFund.defaultAssetSymbol
     // Guard the decrement on the balance itself: a fund that cannot cover the

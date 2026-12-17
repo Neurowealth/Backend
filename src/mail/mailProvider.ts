@@ -1,10 +1,12 @@
 import crypto from 'node:crypto'
 import { logger } from '../utils/logger'
+import { randomUUID } from '../utils/rng'
 import { enqueueOutboundNotification } from '../services/outboundNotifications'
 import { mailWebhookRejectionsTotal } from '../utils/metrics'
 import {
   createSnsSignatureVerifier,
   isSnsEnvelope,
+  confirmSnsSubscription,
   type SnsRejectionReason,
   type SnsSignatureVerifier,
 } from './snsSignature'
@@ -29,6 +31,20 @@ export class SesSignatureVerificationError extends Error {
   }
 }
 
+/**
+ * Raised when the active SMTP mail webhook receives a missing, malformed, or
+ * incorrect `x-signature` (#835). Mirrors `SesSignatureVerificationError` so
+ * the controller's existing code-based 401 mapping covers both providers.
+ */
+export class SmtpSignatureVerificationError extends Error {
+  readonly code = 'SMTP_WEBHOOK_SIGNATURE_INVALID'
+
+  constructor() {
+    super('SMTP webhook failed signature verification')
+    this.name = 'SmtpSignatureVerificationError'
+  }
+}
+
 export interface MailMessage {
   to: string
   subject: string
@@ -43,12 +59,14 @@ export interface MailSendResult {
   provider: string
 }
 
-export interface MailWebhookEvent {
-  type: 'bounce' | 'complaint' | 'delivery'
-  messageId: string
-  recipient: string
-  reason?: string
-}
+export type MailWebhookEvent =
+  | {
+      type: 'bounce' | 'complaint' | 'delivery'
+      messageId: string
+      recipient: string
+      reason?: string
+    }
+  | { type: 'subscription_confirmation' | 'unsubscribe_confirmation' }
 
 export interface MailProvider {
   name: string
@@ -63,14 +81,23 @@ function verifySmtpWebhookSignature(
   signature: string | undefined,
   payload: string
 ): boolean {
-  if (!signature) return false
+  if (typeof signature !== 'string') return false
   const signingSecret = process.env.SMTP_WEBHOOK_SECRET
   if (!signingSecret) return false
-  const computed = crypto
+  // Reject non-hex or wrong-length signatures up front — `timingSafeEqual`
+  // throws on a buffer-length mismatch, which previously surfaced as a 500
+  // instead of a clean 401/400 (#835).
+  if (!/^[0-9a-f]+$/i.test(signature)) return false
+  const expected = crypto
     .createHmac('sha256', signingSecret)
     .update(payload)
-    .digest('hex')
-  return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(computed))
+    .digest()
+  if (signature.length !== expected.length * 2) return false
+  const provided = Buffer.from(signature, 'hex')
+  return (
+    provided.length === expected.length &&
+    crypto.timingSafeEqual(provided, expected)
+  )
 }
 
 /**
@@ -85,7 +112,7 @@ export class MockMailProvider implements MailProvider {
       throw new Error('Email message must include a plaintext part')
     }
     this.sentMessages.push(message)
-    const messageId = `msg_mock_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+    const messageId = `msg_mock_${Date.now()}_${randomUUID()}`
     logger.info(
       `[MockMailProvider] Sent email to ${message.to}: ${message.subject}`
     )
@@ -134,11 +161,12 @@ export class SmtpMailProvider implements MailProvider {
       process.env.SMTP_PASS
     ) {
       try {
+        const smtpPort = this.validateSmtpPort(process.env.SMTP_PORT)
         // Nodemailer is lazily imported to avoid hard dependency
         const nodemailer = require('nodemailer')
         this.transporter = nodemailer.createTransport({
           host: process.env.SMTP_HOST,
-          port: parseInt(process.env.SMTP_PORT),
+          port: smtpPort,
           secure: process.env.SMTP_SECURE !== 'false',
           connectionTimeout: 10_000,
           socketTimeout: 10_000,
@@ -153,6 +181,19 @@ export class SmtpMailProvider implements MailProvider {
         })
       }
     }
+  }
+
+  private validateSmtpPort(portStr: string): number {
+    const port = Number.parseInt(portStr, 10)
+    if (Number.isNaN(port)) {
+      throw new Error(`Invalid SMTP_PORT: "${portStr}" is not a valid integer`)
+    }
+    if (port < 1 || port > 65535) {
+      throw new Error(
+        `Invalid SMTP_PORT: ${port} is outside valid port range (1-65535)`
+      )
+    }
+    return port
   }
 
   async send(message: MailMessage): Promise<MailSendResult> {
@@ -185,15 +226,23 @@ export class SmtpMailProvider implements MailProvider {
   }
 
   parseWebhook(rawPayload: any, signature?: string): MailWebhookEvent | null {
-    if (!rawPayload || !rawPayload.event) return null
-
-    if (signature) {
-      const payload = JSON.stringify(rawPayload)
-      if (!verifySmtpWebhookSignature(signature, payload)) {
-        logger.warn('[SmtpMailProvider] Invalid webhook signature')
-        return null
-      }
+    // A signature is mandatory whenever SMTP is the active webhook provider
+    // (#835) — an unauthenticated caller must never be able to mutate email
+    // identity status by POSTing a bounce/complaint payload with no header.
+    const payload = JSON.stringify(rawPayload ?? null)
+    if (!verifySmtpWebhookSignature(signature, payload)) {
+      logger.warn(
+        '[SmtpMailProvider] Rejected webhook: missing or invalid signature'
+      )
+      throw new SmtpSignatureVerificationError()
     }
+
+    if (
+      !rawPayload ||
+      typeof rawPayload.email !== 'string' ||
+      !rawPayload.event
+    )
+      return null
 
     return {
       type:
@@ -294,6 +343,13 @@ export class SesMailProvider implements MailProvider {
     rawPayload: any,
     signature?: string
   ): Promise<MailWebhookEvent | null> {
+    if (typeof rawPayload === 'string') {
+      try {
+        rawPayload = JSON.parse(rawPayload)
+      } catch {
+        throw new SesSignatureVerificationError('missing_signing_fields')
+      }
+    }
     if (!rawPayload || typeof rawPayload !== 'object') return null
 
     // SES never posts its notification JSON directly — it posts an SNS
@@ -310,6 +366,14 @@ export class SesMailProvider implements MailProvider {
       this.rejectWebhook(outcome.reason)
       throw new SesSignatureVerificationError(outcome.reason)
     }
+    if (rawPayload.Type === 'SubscriptionConfirmation') {
+      await confirmSnsSubscription(rawPayload)
+      return { type: 'subscription_confirmation' }
+    }
+    if (rawPayload.Type === 'UnsubscribeConfirmation') {
+      return { type: 'unsubscribe_confirmation' }
+    }
+
     // The SNS envelope's `Message` carries the SES notification JSON: the
     // pieces we map from (notificationType, mail, bounce/complaint) live
     // there, not on the envelope itself.
@@ -397,28 +461,38 @@ export class MailRegistry {
     fallback: MailProvider
   } {
     // Priority: SES > SMTP > Mock
-    let primary: MailProvider
-    let fallback: MailProvider
-
     const smtpProvider = new SmtpMailProvider()
     const sesProvider = new SesMailProvider()
-    const mockProvider = new MockMailProvider()
+
+    let primary: MailProvider | null
+    let fallback: MailProvider | null
 
     if (process.env.AWS_REGION && process.env.SES_FROM_EMAIL) {
       primary = sesProvider
       fallback =
-        process.env.SMTP_HOST && process.env.SMTP_USER
-          ? smtpProvider
-          : mockProvider
+        process.env.SMTP_HOST && process.env.SMTP_USER ? smtpProvider : null
     } else if (process.env.SMTP_HOST && process.env.SMTP_USER) {
       primary = smtpProvider
-      fallback = mockProvider
+      fallback = null
     } else {
-      primary = mockProvider
-      fallback = mockProvider
+      primary = null
+      fallback = null
     }
 
-    return { primary, fallback }
+    // The mock provider records a message and reports success without
+    // delivering anything — fine in dev/test, but in production it would let
+    // delivery go silently missing (#836). Never select it outside tests.
+    if ((!primary || !fallback) && process.env.NODE_ENV === 'production') {
+      throw new Error(
+        '[MailRegistry] Production requires a real primary and fallback mail provider ' +
+          '(configure SES and/or SMTP) — refusing to silently fall back to the mock provider.'
+      )
+    }
+
+    return {
+      primary: primary ?? new MockMailProvider(),
+      fallback: fallback ?? new MockMailProvider(),
+    }
   }
 
   refreshProviders(): void {
@@ -469,24 +543,16 @@ export class MailRegistry {
     rawPayload: any,
     signature?: string
   ): Promise<MailWebhookEvent | null> {
-    try {
-      const primary = await this.primaryProvider.parseWebhook(
+    const allowMock = process.env.NODE_ENV === 'test'
+    if (allowMock || this.primaryProvider.name !== 'mock') {
+      const event = await this.primaryProvider.parseWebhook(
         rawPayload,
         signature
       )
-      if (primary) return primary
-    } catch (err) {
-      if (err instanceof SesSignatureVerificationError) throw err
-      // A provider error that is not an authentication failure must not fail
-      // the whole path on a delivery the fallback might understand.
-      logger.warn('[MailRegistry] Mail webhook error on primary provider', {
-        provider: this.primaryProvider.name,
-        error: err instanceof Error ? err.message : String(err),
-      })
+      if (event) return event
     }
-    return (
-      (await this.fallbackProvider.parseWebhook(rawPayload, signature)) ?? null
-    )
+    if (!allowMock && this.fallbackProvider.name === 'mock') return null
+    return this.fallbackProvider.parseWebhook(rawPayload, signature)
   }
 }
 

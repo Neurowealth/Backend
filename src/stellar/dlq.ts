@@ -11,6 +11,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { xdr } from '@stellar/stellar-sdk'
 import { logger } from '../utils/logger'
+import { randomFloat } from '../utils/rng'
 import db from '../db'
 import { updateDlqSize } from '../utils/metrics'
 import { config } from '../config'
@@ -64,7 +65,7 @@ export const BACKOFF_MAX_MS = 3_600_000 // 1 h
  */
 export function computeBackoffMs(
   retryCount: number,
-  rng: () => number = Math.random
+  rng: () => number = randomFloat
 ): number {
   const exp = Math.min(BACKOFF_BASE_MS * 2 ** retryCount, BACKOFF_MAX_MS)
   const jitter = 0.5 + rng() // uniform(0.5, 1.5)
@@ -229,7 +230,7 @@ export class DeadLetterQueue {
     poisoned: number
   }> {
     const now = opts.now ?? (() => new Date())
-    const rng = opts.rng ?? Math.random
+    const rng = opts.rng ?? randomFloat
 
     const rows: PrismaDeadLetterRow[] = await (
       db as any
