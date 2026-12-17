@@ -23,11 +23,15 @@ const userStore = new Map<string, TelegramUser>()
 
 /** Fallback store for link codes when Redis is not configured/unavailable. */
 export const TELEGRAM_LINK_CODE_TTL_MS = 10 * 60 * 1000 // 10 minutes
+export const TELEGRAM_LINK_CODE_LENGTH = 8
+export const TELEGRAM_LINK_MAX_ATTEMPTS = 5
+export const TELEGRAM_LINK_ATTEMPT_WINDOW_MS = 10 * 60 * 1000
 const LINK_CODE_SWEEP_INTERVAL_MS = 60 * 1000
 const linkCodes = new Map<
   string,
   { code: string; chatId: string; expiresAt: number }
 >()
+const linkAttempts = new Map<string, { count: number; resetAt: number }>()
 
 const pendingCreations = new Map<string, Promise<TelegramUser>>()
 
@@ -114,6 +118,7 @@ linkCodeCleanupTimer.unref?.()
 export function clearTelegramUsersForTests(): void {
   userStore.clear()
   linkCodes.clear()
+  linkAttempts.clear()
   pendingCreations.clear()
 }
 
@@ -187,7 +192,7 @@ export async function createOrGetTelegramUser(
 }
 
 export async function createLinkCode(chatId: string): Promise<string> {
-  const code = `TLG-${randomCode(6)}`
+  const code = `TLG-${randomCode(TELEGRAM_LINK_CODE_LENGTH)}`
   const expiresAt = Date.now() + TELEGRAM_LINK_CODE_TTL_MS
 
   const redis = getRedisClient()
@@ -246,11 +251,31 @@ export async function linkTelegramChat(
   chatId: string,
   code: string
 ): Promise<TelegramUser> {
+  const now = Date.now()
+  const attemptRecord = linkAttempts.get(chatId)
+  if (
+    attemptRecord &&
+    attemptRecord.resetAt > now &&
+    attemptRecord.count >= TELEGRAM_LINK_MAX_ATTEMPTS
+  ) {
+    throw new Error('Too many invalid link attempts. Please try again later.')
+  }
+
   const linkedChatId = await consumeLinkCode(code)
   if (!linkedChatId) {
+    const nextCount =
+      attemptRecord && attemptRecord.resetAt > now ? attemptRecord.count + 1 : 1
+    linkAttempts.set(chatId, {
+      count: nextCount,
+      resetAt:
+        attemptRecord && attemptRecord.resetAt > now
+          ? attemptRecord.resetAt
+          : now + TELEGRAM_LINK_ATTEMPT_WINDOW_MS,
+    })
     throw new Error('Invalid or expired link code')
   }
 
+  linkAttempts.delete(chatId)
   const user = await createOrGetTelegramUser(chatId)
   user.linked = true
   await persistTelegramUser(user)
