@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import {
   handleSseConnection,
   parseSafeEventSeq,
+  parseSseAfterSeq,
 } from '../../../src/sse/handler'
 import {
   deliverToLocalSubscribers,
@@ -291,6 +292,48 @@ describe('SSE Handler lifecycle and gap-free replay', () => {
     jest.useRealTimers()
   })
 
+  it('closes a delegated SSE stream when its sub-account grant is revoked (#881)', async () => {
+    jest.useFakeTimers()
+    const recheck = jest.fn().mockResolvedValue({
+      ok: false,
+      message: 'Sub-account grant revoked',
+    })
+    ;(authenticateStreamRequest as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      viewerUserId: 'parent-1',
+      streamUserId: 'child-1',
+      allowedTopics: ['transfers', 'trades'],
+      recheck,
+    })
+
+    const { req, res, writes } = makeOpenStream()
+    await handleSseConnection(req, res)
+    expect(getSseConnectionCount()).toBe(1)
+
+    await jest.advanceTimersByTimeAsync(config.websocket.sessionRecheckMs + 1)
+
+    expect(recheck).toHaveBeenCalled()
+    expect(writes.join('')).toContain('event: session_revoked')
+    expect(writes.join('')).toContain('Sub-account grant revoked')
+    expect(res.end).toHaveBeenCalled()
+    expect(getSseConnectionCount()).toBe(0)
+    jest.useRealTimers()
+  })
+
+  it('rejects a revoked delegated SSE subscription with 403 (#881)', async () => {
+    ;(authenticateStreamRequest as jest.Mock).mockResolvedValueOnce({
+      ok: false,
+      error: 'Sub-account grant revoked',
+      status: 403,
+    })
+    const { req, res } = makeOpenStream()
+
+    await handleSseConnection(req, res)
+
+    expect(res.status).toHaveBeenCalledWith(403)
+    expect(res.flushHeaders).not.toHaveBeenCalled()
+  })
+
   it('closeUserSockets also ends matching SSE responses', async () => {
     const { req, res, writes } = makeOpenStream()
     await handleSseConnection(req, res)
@@ -346,6 +389,108 @@ describe('SSE Handler lifecycle and gap-free replay', () => {
       expect(mockDb.userEvent.findMany).not.toHaveBeenCalled()
       req.emit('close')
     })
+  })
+})
+
+describe('SSE replay page truncation (#880)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks()
+    resetHub()
+    resetSseConnectionsForTests()
+    ;(authenticateStreamRequest as jest.Mock).mockResolvedValue({
+      ok: true,
+      viewerUserId: 'user-1',
+      streamUserId: 'user-1',
+      allowedTopics: ['transfers'],
+    })
+    mockDb.userEvent = {
+      findMany: jest.fn(),
+      findFirst: jest.fn().mockResolvedValue(null),
+    }
+  })
+
+  afterEach(() => {
+    resetHub()
+    resetSseConnectionsForTests()
+  })
+
+  it('emits replay_truncated and does not advance Last-Event-ID past 500 delivered events', async () => {
+    const rows = Array.from({ length: 501 }, (_, i) => ({
+      seq: BigInt(i + 2),
+      topic: 'transfers',
+      type: 'transfer.created',
+      payload: { n: i + 2 },
+      createdAt: new Date(),
+    }))
+    mockDb.userEvent.findMany.mockResolvedValue(rows)
+
+    const req: any = new EventEmitter()
+    req.headers = { 'last-event-id': '1' }
+    req.query = { topics: 'transfers' }
+    const writes: string[] = []
+    const res: any = {
+      setHeader: jest.fn(),
+      flushHeaders: jest.fn(),
+      write: jest.fn((chunk: string) => {
+        writes.push(chunk)
+        return true
+      }),
+      end: jest.fn(),
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+      destroyed: false,
+      writableEnded: false,
+      writableLength: 0,
+    }
+
+    await handleSseConnection(req, res)
+
+    const eventFrames = writes.filter((w) => w.includes('id: '))
+    expect(eventFrames).toHaveLength(500)
+    expect(eventFrames[eventFrames.length - 1]).toContain('id: 501')
+    expect(writes.join('')).not.toContain('id: 502')
+    expect(writes.join('')).toContain('event: replay_truncated')
+    expect(writes.join('')).toContain('"lastDeliveredSeq":501')
+    expect(writes.join('')).toContain('"hasMore":true')
+    expect(res.end).toHaveBeenCalled()
+    expect(getSseConnectionCount()).toBe(0)
+  })
+
+  it('probes for more rows when the store clamps the page to its own limit', async () => {
+    const rows = Array.from({ length: 500 }, (_, i) => ({
+      seq: BigInt(i + 2),
+      topic: 'transfers',
+      type: 'transfer.created',
+      payload: { n: i + 2 },
+      createdAt: new Date(),
+    }))
+    mockDb.userEvent.findMany.mockResolvedValue(rows)
+    mockDb.userEvent.findFirst.mockResolvedValue({ seq: BigInt(502) })
+
+    const req: any = new EventEmitter()
+    req.headers = { 'last-event-id': '1' }
+    req.query = { topics: 'transfers' }
+    const writes: string[] = []
+    const res: any = {
+      setHeader: jest.fn(),
+      flushHeaders: jest.fn(),
+      write: jest.fn((chunk: string) => {
+        writes.push(chunk)
+        return true
+      }),
+      end: jest.fn(),
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+      destroyed: false,
+      writableEnded: false,
+      writableLength: 0,
+    }
+
+    await handleSseConnection(req, res)
+
+    expect(writes.join('')).toContain('event: replay_truncated')
+    expect(writes.join('')).toContain('"lastDeliveredSeq":501')
+    expect(res.end).toHaveBeenCalled()
   })
 })
 
