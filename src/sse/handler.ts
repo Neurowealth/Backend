@@ -14,6 +14,20 @@ import {
 export const SSE_HEARTBEAT_MS = 15000
 export const SSE_MAX_BUFFER_BYTES = 64 * 1024 // 64KB backpressure threshold
 
+/**
+ * Parse an SSE sequence cursor (`Last-Event-ID` header or `afterSeq` query param).
+ * Accepts only non-negative base-10 integer strings within JS safe integer range
+ * (`0 <= n <= Number.MAX_SAFE_INTEGER`). Returns `null` when absent or invalid.
+ */
+export function parseSafeEventSeq(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null
+  return parsed
+}
+
 export async function handleSseConnection(
   req: Request,
   res: Response
@@ -133,21 +147,10 @@ export async function handleSseConnection(
     close: closeStream,
   })
 
-  // Check Last-Event-ID or afterSeq
-  const lastEventIdHeader = req.headers['last-event-id']
-  const afterSeqParam = req.query.afterSeq
-  let afterSeq = 0
-  if (
-    typeof lastEventIdHeader === 'string' &&
-    !isNaN(parseInt(lastEventIdHeader, 10))
-  ) {
-    afterSeq = parseInt(lastEventIdHeader, 10)
-  } else if (
-    typeof afterSeqParam === 'string' &&
-    !isNaN(parseInt(afterSeqParam, 10))
-  ) {
-    afterSeq = parseInt(afterSeqParam, 10)
-  }
+  // Check Last-Event-ID or afterSeq (bounded to non-negative safe integers)
+  const parsedLastEventId = parseSafeEventSeq(req.headers['last-event-id'])
+  const parsedAfterSeq = parseSafeEventSeq(req.query.afterSeq)
+  const afterSeq = parsedLastEventId ?? parsedAfterSeq ?? 0
 
   let isReplaying = afterSeq > 0
   const liveBuffer: UserEventEnvelope[] = []

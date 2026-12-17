@@ -15,6 +15,10 @@ declare global {
       /** Guards against re-running rate-limit key verification for one request. */
       rateLimitApiKeyLookupDone?: boolean
       apiKeyAllowWithdrawals?: boolean
+      /** Opt-out flag for content-type restriction middleware (e.g. webhooks). */
+      allowUrlEncoded?: boolean
+      /** Per-route body size limit override set by allowBodySizeOverride(). */
+      bodySizeLimitOverride?: string
       isFeatureEnabled?: (flagKey: string) => boolean
       evaluateFeatureFlag?: (flagKey: string) => FlagEvaluationResult
       auth?: {
@@ -24,6 +28,10 @@ declare global {
         network: Network
         actingAsUserId?: string // set by requireSubAccountPermission when parent acts on child
       }
+    }
+
+    interface Locals {
+      correlationId?: string
     }
   }
 }

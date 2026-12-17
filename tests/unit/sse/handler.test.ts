@@ -1,5 +1,8 @@
 import { EventEmitter } from 'node:events'
-import { handleSseConnection } from '../../../src/sse/handler'
+import {
+  handleSseConnection,
+  parseSafeEventSeq,
+} from '../../../src/sse/handler'
 import {
   deliverToLocalSubscribers,
   countLocalSubscribers,
@@ -299,5 +302,49 @@ describe('SSE Handler lifecycle and gap-free replay', () => {
     expect(writes.join('')).toContain('event: session_revoked')
     expect(res.end).toHaveBeenCalled()
     expect(getSseConnectionCount()).toBe(0)
+  })
+
+  describe('lastEventId / afterSeq safe integer validation (#1014)', () => {
+    it('accepts non-negative safe integer strings and rejects unsafe or invalid values', () => {
+      expect(parseSafeEventSeq('0')).toBe(0)
+      expect(parseSafeEventSeq('42')).toBe(42)
+      expect(parseSafeEventSeq(String(Number.MAX_SAFE_INTEGER))).toBe(
+        Number.MAX_SAFE_INTEGER
+      )
+
+      // Beyond Number.MAX_SAFE_INTEGER
+      expect(parseSafeEventSeq('9007199254740992')).toBeNull()
+      expect(parseSafeEventSeq('999999999999999999999999')).toBeNull()
+
+      // Negative, decimal, non-numeric, trailing garbage, empty
+      expect(parseSafeEventSeq('-1')).toBeNull()
+      expect(parseSafeEventSeq('1.5')).toBeNull()
+      expect(parseSafeEventSeq('12abc')).toBeNull()
+      expect(parseSafeEventSeq('1e5')).toBeNull()
+      expect(parseSafeEventSeq('')).toBeNull()
+      expect(parseSafeEventSeq(undefined)).toBeNull()
+    })
+
+    it('treats unsafe last-event-id values as absent and skips replay', async () => {
+      const { req, res } = makeOpenStream()
+      req.headers = { 'last-event-id': '9007199254740992' }
+
+      await handleSseConnection(req, res)
+
+      expect(res.flushHeaders).toHaveBeenCalled()
+      expect(mockDb.userEvent.findMany).not.toHaveBeenCalled()
+      req.emit('close')
+    })
+
+    it('treats negative afterSeq query values as absent and skips replay', async () => {
+      const { req, res } = makeOpenStream()
+      req.query = { topics: 'transfers', afterSeq: '-10' }
+
+      await handleSseConnection(req, res)
+
+      expect(res.flushHeaders).toHaveBeenCalled()
+      expect(mockDb.userEvent.findMany).not.toHaveBeenCalled()
+      req.emit('close')
+    })
   })
 })
