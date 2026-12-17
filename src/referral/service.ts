@@ -1036,6 +1036,9 @@ export async function payoutActivatedConversions(): Promise<{
     const rewardTransactionIds = [
       config.referral.ownerReward > 0 ? ownerRewardTxId : null,
       config.referral.referredReward > 0 ? referredRewardTxId : null,
+      config.referral.tier2Enabled && config.referral.tier2Reward > 0
+        ? tier2RewardTxId
+        : null,
     ].filter((id): id is string => id !== null)
     if (rewardTransactionIds.length > 0) {
       const rewardTransactions = await db.transaction.findMany({

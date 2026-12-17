@@ -218,21 +218,41 @@ export async function getStrategyRiskMetrics(
   const actualDays = Math.min(windowDays, 90)
   const fromDate = new Date(now.getTime() - actualDays * 24 * 60 * 60 * 1000)
 
-  const snapshots = await db.yieldSnapshot.findMany({
-    where: {
-      OR: [
-        { positionId: publishedStrategyId },
-        { position: { protocolName: publishedStrategyId } },
-      ],
-      snapshotAt: { gte: fromDate, lte: now },
-    },
+  const strategy = await db.publishedStrategy.findUnique({
+    where: { id: publishedStrategyId },
     select: {
-      snapshotAt: true,
-      principalAmount: true,
-      yieldAmount: true,
+      userId: true,
+      followers: {
+        where: { unfollowedAt: null },
+        select: { followerUserId: true },
+      },
     },
-    orderBy: { snapshotAt: 'asc' },
   })
+
+  const userIds = strategy
+    ? Array.from(
+        new Set([
+          strategy.userId,
+          ...strategy.followers.map((f) => f.followerUserId),
+        ])
+      )
+    : []
+
+  const snapshots =
+    userIds.length === 0
+      ? []
+      : await db.yieldSnapshot.findMany({
+          where: {
+            position: { userId: { in: userIds } },
+            snapshotAt: { gte: fromDate, lte: now },
+          },
+          select: {
+            snapshotAt: true,
+            principalAmount: true,
+            yieldAmount: true,
+          },
+          orderBy: { snapshotAt: 'asc' },
+        })
 
   const buckets = new Map<number, { principal: number; yield: number }>()
   for (const s of snapshots) {
