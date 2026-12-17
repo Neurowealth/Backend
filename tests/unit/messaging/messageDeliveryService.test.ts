@@ -61,7 +61,7 @@ describe('MessageDeliveryService (#493)', () => {
 
     it('tracks successful WhatsApp message delivery with Twilio SID', async () => {
       jest
-        .spyOn(twilioClient, 'sendWhatsAppMessage')
+        .spyOn(twilioClient, 'sendTwilioMessageNow')
         .mockResolvedValue('SM-twilio-sid-1')
 
       const record = await messageDeliveryService.send({
@@ -118,7 +118,7 @@ describe('MessageDeliveryService (#493)', () => {
     it('triggers fallback channel when primary channel fails and fallback is configured', async () => {
       // Primary fails with terminal error
       jest
-        .spyOn(twilioClient, 'sendWhatsAppMessage')
+        .spyOn(twilioClient, 'sendTwilioMessageNow')
         .mockRejectedValue(new Error('21211: Invalid phone number'))
       // Fallback succeeds
       jest.spyOn(telegramClient, 'sendTelegramMessage').mockResolvedValue({
@@ -139,6 +139,132 @@ describe('MessageDeliveryService (#493)', () => {
       expect(record.fallbackChannel).toBe('TELEGRAM')
       expect(record.fallbackRecipient).toBe('987654321')
       expect(record.providerMessageId).toBe('tlg-fallback-id')
+    })
+
+    it('invokes Twilio directly (not enqueue-only) and retries/falls back on provider failure (#877)', async () => {
+      const enqueueSpy = jest.spyOn(twilioClient, 'sendWhatsAppMessage')
+      const transientErr = Object.assign(new Error('Twilio 503 unavailable'), {
+        status: 503,
+      })
+      const sendNowSpy = jest
+        .spyOn(twilioClient, 'sendTwilioMessageNow')
+        .mockRejectedValueOnce(transientErr)
+
+      const retrying = await messageDeliveryService.send({
+        channel: 'WHATSAPP',
+        recipient: '+15551230000',
+        body: 'Needs real Twilio delivery',
+        maxAttempts: 3,
+      })
+
+      expect(enqueueSpy).not.toHaveBeenCalled()
+      expect(sendNowSpy).toHaveBeenCalledWith(
+        {
+          to: 'whatsapp:+15551230000',
+          body: 'Needs real Twilio delivery',
+        },
+        'whatsapp'
+      )
+      expect(retrying.status).toBe('PENDING')
+      expect(retrying.providerMessageId).toBeNull()
+      expect(retrying.deliveredAt).toBeNull()
+      expect(retrying.nextAttemptAt).toBeInstanceOf(Date)
+      expect(retrying.lastError).toContain('Twilio 503 unavailable')
+    })
+
+    it('resolves linked Telegram chat by wallet address on WhatsApp delivery failure (#878)', async () => {
+      const userManager = await import('../../../src/telegram/userManager')
+      const walletMod = await import('../../../src/stellar/wallet')
+      userManager.clearTelegramUsersForTests()
+
+      const walletAddress = 'G' + 'F'.repeat(55)
+      jest.spyOn(walletMod, 'createCustodialWallet').mockResolvedValue({
+        publicKey: walletAddress,
+      } as any)
+
+      const code = await userManager.createLinkCode('tlg-chat-878')
+      await userManager.linkTelegramChat('tlg-chat-878', code)
+
+      jest.spyOn(db.user, 'findUnique').mockResolvedValue({
+        walletAddress,
+      } as any)
+      jest
+        .spyOn(twilioClient, 'sendTwilioMessageNow')
+        .mockRejectedValue(new Error('21211: Invalid phone number'))
+      const tlgSpy = jest
+        .spyOn(telegramClient, 'sendTelegramMessage')
+        .mockResolvedValue({
+          ok: true,
+          messageId: 'tlg-resolved-fallback-1',
+        })
+
+      const record = await messageDeliveryService.send({
+        channel: 'WHATSAPP',
+        recipient: '+15550001111',
+        userId: 'user-linked-878',
+        body: 'Alert with automatic Telegram fallback',
+      })
+
+      expect(record.status).toBe('DELIVERED')
+      expect(record.fallbackTriggered).toBe(true)
+      expect(record.fallbackChannel).toBe('TELEGRAM')
+      expect(record.fallbackRecipient).toBe('tlg-chat-878')
+      expect(record.providerMessageId).toBe('tlg-resolved-fallback-1')
+      expect(tlgSpy).toHaveBeenCalledWith({
+        chatId: 'tlg-chat-878',
+        text: 'Alert with automatic Telegram fallback',
+      })
+    })
+
+    it('does not fabricate a Telegram fallback recipient for unlinked or unknown users (#878)', async () => {
+      const userManager = await import('../../../src/telegram/userManager')
+      const walletMod = await import('../../../src/stellar/wallet')
+      userManager.clearTelegramUsersForTests()
+
+      const unlinkedWallet = 'G' + 'U'.repeat(55)
+      jest.spyOn(walletMod, 'createCustodialWallet').mockResolvedValue({
+        publicKey: unlinkedWallet,
+      } as any)
+
+      // Create Telegram user WITHOUT linking it (linked: false)
+      await userManager.createOrGetTelegramUser('tlg-unlinked-chat')
+
+      jest.spyOn(db.user, 'findUnique').mockResolvedValue({
+        walletAddress: unlinkedWallet,
+      } as any)
+      jest
+        .spyOn(twilioClient, 'sendTwilioMessageNow')
+        .mockRejectedValue(new Error('21211: Invalid phone number'))
+      const tlgSpy = jest.spyOn(telegramClient, 'sendTelegramMessage')
+
+      const unlinkedRecord = await messageDeliveryService.send({
+        channel: 'WHATSAPP',
+        recipient: '+15550002222',
+        userId: 'user-unlinked-878',
+        body: 'Should dead-letter for unlinked user',
+      })
+
+      expect(unlinkedRecord.status).toBe('DEAD_LETTER')
+      expect(unlinkedRecord.fallbackTriggered).toBe(false)
+      expect(unlinkedRecord.fallbackRecipient).toBeNull()
+      expect(tlgSpy).not.toHaveBeenCalled()
+
+      // Missing Telegram user altogether
+      jest.spyOn(db.user, 'findUnique').mockResolvedValue({
+        walletAddress: 'G' + 'M'.repeat(55),
+      } as any)
+
+      const missingRecord = await messageDeliveryService.send({
+        channel: 'WHATSAPP',
+        recipient: '+15550003333',
+        userId: 'user-missing-878',
+        body: 'Should dead-letter for user without Telegram',
+      })
+
+      expect(missingRecord.status).toBe('DEAD_LETTER')
+      expect(missingRecord.fallbackTriggered).toBe(false)
+      expect(missingRecord.fallbackRecipient).toBeNull()
+      expect(tlgSpy).not.toHaveBeenCalled()
     })
   })
 
@@ -247,7 +373,7 @@ describe('MessageDeliveryService (#493)', () => {
         ok: true,
         messageId: 'm1',
       })
-      jest.spyOn(twilioClient, 'sendWhatsAppMessage').mockResolvedValue('m2')
+      jest.spyOn(twilioClient, 'sendTwilioMessageNow').mockResolvedValue('m2')
 
       await messageDeliveryService.send({
         channel: 'TELEGRAM',

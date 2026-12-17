@@ -85,8 +85,8 @@ router.get('/:id', requireAuth, async (req: Request, res: Response) => {
 router.post(
   '/:id/approve',
   requireAuth,
-  idempotent({ required: false, ttlSeconds: 86400 }),
   validate({ body: approveSchema, errorMessage: 'Validation error' }),
+  idempotent({ required: false, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
       const result = await decide(
@@ -106,8 +106,8 @@ router.post(
 router.post(
   '/:id/reject',
   requireAuth,
-  idempotent({ required: false, ttlSeconds: 86400 }),
   validate({ body: rejectSchema, errorMessage: 'Validation error' }),
+  idempotent({ required: false, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
       const result = await decide(

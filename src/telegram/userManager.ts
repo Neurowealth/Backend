@@ -20,6 +20,9 @@ export type TelegramUser = {
 
 /** Local mirror used by synchronous read accessors and no-Redis environments. */
 const userStore = new Map<string, TelegramUser>()
+/** Reverse indexes for wallet/userId -> chatId fallback resolution (#878). */
+const walletToChatId = new Map<string, string>()
+const userIdToChatId = new Map<string, string>()
 
 /** Fallback store for link codes when Redis is not configured/unavailable. */
 export const TELEGRAM_LINK_CODE_TTL_MS = 10 * 60 * 1000 // 10 minutes
@@ -36,6 +39,8 @@ const linkAttempts = new Map<string, { count: number; resetAt: number }>()
 const pendingCreations = new Map<string, Promise<TelegramUser>>()
 
 const USER_REDIS_PREFIX = 'telegram:user:'
+const WALLET_REDIS_PREFIX = 'telegram:wallet:'
+const USER_ID_REDIS_PREFIX = 'telegram:userid:'
 const LINK_REDIS_PREFIX = 'telegram:link:'
 const USER_LOCK_PREFIX = 'telegram:user-lock:'
 
@@ -47,12 +52,28 @@ function redisUserKey(chatId: string): string {
   return `${USER_REDIS_PREFIX}${chatId}`
 }
 
+function redisWalletKey(walletAddress: string): string {
+  return `${WALLET_REDIS_PREFIX}${walletAddress.trim()}`
+}
+
+function redisUserIdKey(userId: string): string {
+  return `${USER_ID_REDIS_PREFIX}${userId.trim()}`
+}
+
 function redisLinkKey(code: string): string {
   return `${LINK_REDIS_PREFIX}${code}`
 }
 
 function cacheUser(user: TelegramUser): void {
   userStore.set(memoryUserKey(user.chatId), user)
+  const wallet = user.walletAddress?.trim()
+  if (wallet) {
+    walletToChatId.set(wallet, user.chatId)
+  }
+  const uid = user.id?.trim()
+  if (uid) {
+    userIdToChatId.set(uid, user.chatId)
+  }
 }
 
 async function loadTelegramUser(chatId: string): Promise<TelegramUser | null> {
@@ -67,7 +88,7 @@ async function loadTelegramUser(chatId: string): Promise<TelegramUser | null> {
       redisUserKey(chatId)
     )
     if (remote) {
-      userStore.set(cacheKey, remote)
+      cacheUser(remote)
       return remote
     }
     return local
@@ -86,7 +107,22 @@ async function persistTelegramUser(user: TelegramUser): Promise<void> {
   if (!redis) return
 
   try {
-    await setSharedJson(redis, redisUserKey(user.chatId), user)
+    const writes: Array<Promise<void>> = [
+      setSharedJson(redis, redisUserKey(user.chatId), user),
+    ]
+    const wallet = user.walletAddress?.trim()
+    if (wallet) {
+      writes.push(
+        setSharedJson(redis, redisWalletKey(wallet), { chatId: user.chatId })
+      )
+    }
+    const uid = user.id?.trim()
+    if (uid) {
+      writes.push(
+        setSharedJson(redis, redisUserIdKey(uid), { chatId: user.chatId })
+      )
+    }
+    await Promise.all(writes)
   } catch (error) {
     logger.warn('[Telegram] Failed to persist user to shared state', {
       chatId: user.chatId,
@@ -117,6 +153,8 @@ linkCodeCleanupTimer.unref?.()
 
 export function clearTelegramUsersForTests(): void {
   userStore.clear()
+  walletToChatId.clear()
+  userIdToChatId.clear()
   linkCodes.clear()
   linkAttempts.clear()
   pendingCreations.clear()
@@ -124,6 +162,84 @@ export function clearTelegramUsersForTests(): void {
 
 export function getTelegramUser(chatId: string): TelegramUser | null {
   return userStore.get(memoryUserKey(chatId)) ?? null
+}
+
+/**
+ * Synchronous local-cache lookup for a Telegram user by Stellar wallet address (#878).
+ */
+export function getTelegramUserByWalletAddress(
+  walletAddress: string
+): TelegramUser | null {
+  const normalized = walletAddress?.trim()
+  if (!normalized) return null
+  const chatId = walletToChatId.get(normalized)
+  if (!chatId) return null
+  return userStore.get(memoryUserKey(chatId)) ?? null
+}
+
+/**
+ * Resolve a Telegram user by Stellar wallet address, checking local cache
+ * first and falling back to shared Redis state across pods (#878).
+ */
+export async function findTelegramUserByWalletAddress(
+  walletAddress: string
+): Promise<TelegramUser | null> {
+  const normalized = walletAddress?.trim()
+  if (!normalized) return null
+
+  const local = getTelegramUserByWalletAddress(normalized)
+  if (local) return local
+
+  const redis = getRedisClient()
+  if (!redis) return null
+
+  try {
+    const mapping = await getSharedJson<{ chatId?: string }>(
+      redis,
+      redisWalletKey(normalized)
+    )
+    if (!mapping?.chatId) return null
+    return await loadTelegramUser(mapping.chatId)
+  } catch (error) {
+    logger.warn('[Telegram] Failed to resolve user by wallet address', {
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return null
+  }
+}
+
+/**
+ * Resolve a Telegram user by internal userId, checking local cache first and
+ * falling back to shared Redis state across pods (#878).
+ */
+export async function findTelegramUserByUserId(
+  userId: string
+): Promise<TelegramUser | null> {
+  const normalized = userId?.trim()
+  if (!normalized) return null
+
+  const localChatId = userIdToChatId.get(normalized)
+  if (localChatId) {
+    const local = userStore.get(memoryUserKey(localChatId))
+    if (local) return local
+  }
+
+  const redis = getRedisClient()
+  if (!redis) return null
+
+  try {
+    const mapping = await getSharedJson<{ chatId?: string }>(
+      redis,
+      redisUserIdKey(normalized)
+    )
+    if (!mapping?.chatId) return null
+    return await loadTelegramUser(mapping.chatId)
+  } catch (error) {
+    logger.warn('[Telegram] Failed to resolve user by userId', {
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return null
+  }
 }
 
 async function createTelegramUserWithLock(
