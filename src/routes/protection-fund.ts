@@ -83,8 +83,8 @@ router.post(
   '/events',
   requireAdminAuth,
   requireAdminScope('protection-fund:write'),
-  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   validate({ body: declareEventSchema, errorMessage: 'Validation error' }),
+  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
       const declaredBy = adminId(res)
@@ -120,9 +120,9 @@ router.post(
   '/events/:eventId/review',
   requireAdminAuth,
   requireAdminScope('protection-fund:write'),
-  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   validate({ params: eventIdParamSchema, errorMessage: 'Invalid event ID' }),
   validate({ body: reviewEventSchema, errorMessage: 'Validation error' }),
+  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
       const reviewedBy = adminId(res)
@@ -167,11 +167,11 @@ router.post(
   '/contributions',
   requireAdminAuth,
   requireAdminScope('protection-fund:write'),
-  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   validate({
     body: recordContributionSchema,
     errorMessage: 'Validation error',
   }),
+  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
       const createdBy = adminId(res)
@@ -210,8 +210,8 @@ router.post(
   '/claims/:claimId/payout',
   requireAdminAuth,
   requireAdminScope('protection-fund:write'),
-  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   validate({ params: claimIdParamSchema, errorMessage: 'Invalid claim ID' }),
+  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
       const { claimId } = req.params as unknown as { claimId: string }

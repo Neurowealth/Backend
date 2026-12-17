@@ -100,10 +100,18 @@ authoritative. A record found with `expiresAt <= now` is treated as absent.
 
 ### Which status codes replay vs re-execute
 
-**Every status code is cached and replayed**, including `4xx` validation errors
-and `5xx` handler errors — a client that retries after a `400` will see the
-same `400` on an identical replay, not a second `400` produced by re-running
-validation. The only cases that re-execute are:
+Request schema validation (`validate(...)`) runs **before** `idempotent(...)` on
+every idempotent route (#876). Malformed request bodies or parameters fail fast
+with `400` without acquiring a lock or persisting an idempotency record, so a
+client can fix the input and retry with the same `Idempotency-Key` without
+hitting a cached validation error or `422 idempotency_key_reuse`.
+
+Once a request passes schema validation and reaches the route handler, **every
+handler response status code is cached and replayed**, including handler-level
+`4xx` business errors and `5xx` handler errors — a client that retries after a
+post-validation `400` will see the same `400` on an identical replay, not a
+second `400` produced by re-running the handler. The only cases that re-execute
+are:
 
 - The key is unknown (first request).
 - The key has expired (see above).

@@ -37,11 +37,11 @@ router.post(
   '/',
   requireAuth,
   requireScope('recurring_deposits:write'),
-  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   validate({
     body: createRecurringDepositSchema,
     errorMessage: 'Validation error',
   }),
+  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   enforceUserAccess,
   async (req: Request, res: Response) => {
     try {

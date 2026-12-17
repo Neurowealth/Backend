@@ -112,8 +112,8 @@ router.post(
   '/orders',
   requireAuth,
   requireScope('fiat:write'),
-  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   validate({ body: createFiatOrderSchema, errorMessage: 'Validation error' }),
+  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   enforceUserAccess,
   async (req: Request, res: Response) => {
     const walletAddress = req.auth?.walletAddress

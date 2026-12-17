@@ -29,12 +29,12 @@ router.post(
   requireAuth,
   requireScope('withdraw:write'),
   requireWithdrawScope,
+  validate({ body: withdrawSchema, errorMessage: 'Validation error' }),
   idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   // #473 — irreversible action, so it gets its own tight budget in addition to
   // the caller's general allowance. Placed after authentication so the limiter
   // can key on the real principal rather than the shared NAT address.
   sensitiveRateLimiter,
-  validate({ body: withdrawSchema, errorMessage: 'Validation error' }),
   requireSubAccountPermission('WITHDRAW'),
   async (req: Request, res: Response, next) => {
     try {

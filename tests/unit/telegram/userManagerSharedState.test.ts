@@ -6,6 +6,8 @@ import {
   consumeLinkCode,
   createLinkCode,
   createOrGetTelegramUser,
+  findTelegramUserByUserId,
+  findTelegramUserByWalletAddress,
   linkTelegramChat,
 } from '../../../src/telegram/userManager'
 import { createCustodialWallet } from '../../../src/stellar/wallet'
@@ -167,5 +169,30 @@ describe('Telegram user manager shared-state behavior (#1016)', () => {
     await expect(linkTelegramChat('brute-chat', code)).rejects.toThrow(
       'Too many invalid link attempts'
     )
+  })
+
+  it('persists and resolves walletAddress and userId reverse mappings across pods (#878)', async () => {
+    const redis = new FakeRedis()
+    mockGetRedisClient.mockReturnValue(redis)
+
+    const code = await createLinkCode('fallback-chat')
+    const linked = await linkTelegramChat('fallback-chat', code)
+    expect(linked.linked).toBe(true)
+
+    // Simulate another pod with empty local cache
+    clearTelegramUsersForTests()
+
+    const byWallet = await findTelegramUserByWalletAddress(linked.walletAddress)
+    expect(byWallet?.chatId).toBe('fallback-chat')
+    expect(byWallet?.linked).toBe(true)
+
+    clearTelegramUsersForTests()
+    const byUserId = await findTelegramUserByUserId(linked.id)
+    expect(byUserId?.chatId).toBe('fallback-chat')
+    expect(byUserId?.linked).toBe(true)
+
+    expect(
+      await findTelegramUserByWalletAddress('G' + 'Z'.repeat(55))
+    ).toBeNull()
   })
 })
