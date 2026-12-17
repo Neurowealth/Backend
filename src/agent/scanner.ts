@@ -19,6 +19,45 @@ import {
 const ASSET_SYMBOL = 'USDC'
 const MINIMUM_TVL = 10000
 
+// #993 — upstream protocol payloads are untrusted: APY/TVL/shares/fees must be
+// finite numbers inside plausible domain bounds before they are ranked on.
+// MAX_APY_PERCENT caps the quoted rate at 1000% — anything beyond is a broken
+// feed, not a real yield.
+const MAX_APY_PERCENT = 1000
+
+/** Strict numeric parse for external fields; null on missing/malformed. */
+function parseProviderNumber(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
+/**
+ * Parse a fractional APY field (e.g. 0.05) into percent and enforce domain
+ * bounds. Returns null for malformed, negative, or implausible values.
+ */
+function parseApyPercent(value: unknown): number | null {
+  const fraction = parseProviderNumber(value)
+  if (fraction === null) return null
+  const percent = fraction * 100
+  if (!Number.isFinite(percent) || percent < 0 || percent > MAX_APY_PERCENT) {
+    return null
+  }
+  return percent
+}
+
+/** Parse a non-negative USD amount field; null on missing/malformed/negative. */
+function parseNonNegativeAmount(value: unknown): number | null {
+  const parsed = parseProviderNumber(value)
+  if (parsed === null || parsed < 0) return null
+  return parsed
+}
+
 // Metrics tracking
 const metrics: Record<
   string,
@@ -65,14 +104,22 @@ async function fetchBlendApy(): Promise<YieldProtocol | null> {
       (r: any) => r.asset?.code === 'USDC' || r.asset?.symbol === 'USDC'
     )
 
-    const apyRate = reserve?.supplyApy
-      ? parseFloat(reserve.supplyApy) * 100
-      : null
-
-    const tvl = reserve?.totalSupply ? parseFloat(reserve.totalSupply) : null
-
-    if (apyRate === null)
+    const apyRate = parseApyPercent(reserve?.supplyApy)
+    if (apyRate === null) {
       throw new Error('Could not parse Blend APY from response')
+    }
+
+    let tvl: number | undefined
+    if (reserve?.totalSupply !== undefined && reserve?.totalSupply !== null) {
+      const parsedTvl = parseNonNegativeAmount(reserve.totalSupply)
+      if (parsedTvl === null) {
+        logger.warn('Blend returned malformed totalSupply — ignoring TVL', {
+          totalSupply: reserve.totalSupply,
+        })
+      } else {
+        tvl = parsedTvl
+      }
+    }
 
     const liquiditySnapshot = buildExplicitProtocolLiquiditySnapshot(
       'Blend',
@@ -88,7 +135,7 @@ async function fetchBlendApy(): Promise<YieldProtocol | null> {
     return {
       name: 'Blend',
       apy: apyRate,
-      tvl: tvl ?? undefined,
+      tvl,
       assetSymbol: ASSET_SYMBOL,
       lastUpdated: new Date(),
       isAvailable: true,
@@ -133,8 +180,20 @@ async function fetchStellarDexApy(): Promise<YieldProtocol | null> {
     let weightedApy = 0
 
     for (const pool of pools) {
-      const tvlValue = parseFloat(pool.total_shares || '0')
-      const feeApy = (parseFloat(pool.fee_bp || '30') / 10000) * 365
+      // Missing shares default to 0 (contributes no weight); a present but
+      // malformed value quarantines the pool. fee_bp defaults to 30 when
+      // absent, matching the previous `|| '30'` fallback.
+      const tvlValue = parseNonNegativeAmount(pool.total_shares ?? '0')
+      const feeBp = parseNonNegativeAmount(pool.fee_bp ?? '30')
+      if (tvlValue === null || feeBp === null) {
+        logger.warn('Skipping malformed Stellar DEX pool', {
+          poolId: pool?.id,
+          totalShares: pool?.total_shares,
+          feeBp: pool?.fee_bp,
+        })
+        continue
+      }
+      const feeApy = (feeBp / 10000) * 365
       totalTvl += tvlValue
       weightedApy += feeApy * tvlValue
     }
@@ -179,8 +238,22 @@ async function fetchLumaApy(): Promise<YieldProtocol | null> {
 
     if (!rate) throw new Error('USDC rate not found in Luma response')
 
-    const apyRate = parseFloat(rate.apy) * 100
-    const tvl = rate.tvl ? parseFloat(rate.tvl) : undefined
+    const apyRate = parseApyPercent(rate.apy)
+    if (apyRate === null) {
+      throw new Error('Could not parse Luma APY from response')
+    }
+
+    let tvl: number | undefined
+    if (rate.tvl !== undefined && rate.tvl !== null) {
+      const parsedTvl = parseNonNegativeAmount(rate.tvl)
+      if (parsedTvl === null) {
+        logger.warn('Luma returned malformed tvl — ignoring TVL', {
+          tvl: rate.tvl,
+        })
+      } else {
+        tvl = parsedTvl
+      }
+    }
 
     const liquiditySnapshot = buildExplicitProtocolLiquiditySnapshot(
       'Luma',

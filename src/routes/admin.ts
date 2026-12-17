@@ -43,7 +43,11 @@ import {
 } from '../config/featureFlags'
 import { messageDeliveryService } from '../messaging'
 import { config } from '../config/env'
-import { buildPaginationMeta } from '../utils/pagination'
+import {
+  buildPaginationMeta,
+  parseLimitOffsetParams,
+  parsePageParam,
+} from '../utils/pagination'
 import { adminAuditExportQuerySchema } from '../validators/admin-audit-export'
 import { adminDlqInspectQuerySchema } from '../validators/admin-dlq-validators'
 import { validateFiatLimitPolicyLimits } from '../validators/fiat-limit-policy-validators'
@@ -2126,7 +2130,8 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { status, kind, priority, userId, limit, offset } = req.query
+      const { status, kind, priority, userId } = req.query
+      const { limit, offset } = parseLimitOffsetParams(req.query)
       const { listOps } = await import('../outbox/service')
 
       const result = await listOps({
@@ -2134,8 +2139,8 @@ router.get(
         kind: kind as any,
         priority: priority as any,
         userId: userId as string | undefined,
-        limit: limit ? parseInt(limit as string, 10) : undefined,
-        offset: offset ? parseInt(offset as string, 10) : undefined,
+        limit,
+        offset,
       })
 
       auditLog(req, res, 'OUTBOX_LIST', 'success', {
@@ -2657,14 +2662,11 @@ router.get(
       const to = req.query.to as string | undefined
       const correlationId = req.query.correlationId as string | undefined
       const batchKey = req.query.batchKey as string | undefined
-      const page = Math.max(
-        1,
-        parseInt((req.query.page as string) ?? '1', 10) || 1
-      )
-      const limit = Math.min(
-        50,
-        Math.max(1, parseInt((req.query.limit as string) ?? '10', 10) || 10)
-      )
+      const page = parsePageParam(req.query.page)
+      const { limit } = parseLimitOffsetParams(req.query, {
+        defaultLimit: 10,
+        maxLimit: 50,
+      })
       const skip = (page - 1) * limit
 
       const where: any = {}
@@ -3373,8 +3375,8 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { channel, status, recipient, userId, category, limit, offset } =
-        req.query
+      const { channel, status, recipient, userId, category } = req.query
+      const { limit, offset } = parseLimitOffsetParams(req.query)
 
       const result = await messageDeliveryService.listMessages({
         channel: channel as any,
@@ -3382,8 +3384,8 @@ router.get(
         recipient: recipient as string | undefined,
         userId: userId as string | undefined,
         category: category as string | undefined,
-        limit: limit ? parseInt(limit as string, 10) : undefined,
-        offset: offset ? parseInt(offset as string, 10) : undefined,
+        limit,
+        offset,
       })
 
       auditLog(req, res, 'MESSAGES_LIST', 'success', {
@@ -3642,11 +3644,12 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { status, limit, offset } = req.query
+      const { status } = req.query
+      const { limit, offset } = parseLimitOffsetParams(req.query)
       const result = await listErasureRequests({
         status: status as any,
-        limit: limit ? parseInt(limit as string) : undefined,
-        offset: offset ? parseInt(offset as string) : undefined,
+        limit,
+        offset,
       })
 
       res.json({

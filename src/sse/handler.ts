@@ -15,6 +15,18 @@ export const SSE_HEARTBEAT_MS = 15000
 export const SSE_MAX_BUFFER_BYTES = 64 * 1024 // 64KB backpressure threshold
 
 /**
+ * Parse a Last-Event-ID / afterSeq candidate (#991). Accepts only safe
+ * non-negative integers written as plain digits — `parseInt` partial parses
+ * ('10abc', '10.5', '1e3'), negatives, and unsafe magnitudes are rejected so a
+ * malformed id can never produce an invalid replay cursor. Returns null when
+ * the value is absent or malformed.
+ */
+export function parseSseAfterSeq(value: unknown): number | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const parsed = Number(trimmed)
+  return Number.isSafeInteger(parsed) ? parsed : null
  * Parse an SSE sequence cursor (`Last-Event-ID` header or `afterSeq` query param).
  * Accepts only non-negative base-10 integer strings within JS safe integer range
  * (`0 <= n <= Number.MAX_SAFE_INTEGER`). Returns `null` when absent or invalid.
@@ -147,6 +159,14 @@ export async function handleSseConnection(
     close: closeStream,
   })
 
+  // Check Last-Event-ID or afterSeq. A valid header takes precedence; a
+  // malformed/negative/unsafe value is ignored and falls back to the query
+  // param, then to 0 (live-only, no replay).
+  const lastEventIdHeader = req.headers['last-event-id']
+  const afterSeqParam = req.query.afterSeq
+  const headerSeq = parseSseAfterSeq(lastEventIdHeader)
+  const querySeq = parseSseAfterSeq(afterSeqParam)
+  const afterSeq = headerSeq ?? querySeq ?? 0
   // Check Last-Event-ID or afterSeq (bounded to non-negative safe integers)
   const parsedLastEventId = parseSafeEventSeq(req.headers['last-event-id'])
   const parsedAfterSeq = parseSafeEventSeq(req.query.afterSeq)
