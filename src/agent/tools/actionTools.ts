@@ -41,7 +41,10 @@ import { addCadence } from '../../utils/cadence'
 import { createAlertRuleSchema } from '../../validators/alert-validators'
 import { mapFollowToResponse } from '../../utils/api-formatters'
 import { onChainAmountSchema } from '../../validators/common-validators'
-import { getBreakerStatusForUser } from '../breakerService'
+import {
+  getBreakerStatusForUser,
+  getOpenProtocolBreakers,
+} from '../breakerService'
 import { isPortfolioRebalanceAllowed } from '../volatilityCircuitBreaker'
 
 const CADENCES = ['WEEKLY', 'BIWEEKLY', 'MONTHLY'] as const
@@ -361,13 +364,15 @@ export const rebalanceTool = defineTool({
       }
     }
 
-    // #763: check circuit-breaker state for this user before executing.
-    // Fail-closed: if the check itself throws, block the rebalance.
-    // getBreakerStatusForUser returns { global: string | null; affectingYou: string[] }
-    // where `global` is non-null when the GLOBAL breaker is OPEN.
+    // #763 / #868: check circuit-breaker state for this user and all open
+    // protocol breakers before executing. Fail-closed: if either check throws,
+    // block the rebalance.
     let blockedTargetProtocols: string[] = []
     try {
-      const breakerStatus = await getBreakerStatusForUser(ctx.userId)
+      const [breakerStatus, openProtocolBreakers] = await Promise.all([
+        getBreakerStatusForUser(ctx.userId),
+        getOpenProtocolBreakers(),
+      ])
       if (breakerStatus.global !== null) {
         return {
           ok: false,
@@ -380,11 +385,10 @@ export const rebalanceTool = defineTool({
           error: `Rebalancing is currently paused for your account: ${breakerStatus.affectingYou[0]}`,
         }
       }
-      // blockedTargetProtocols is derived from protocol-level open breakers;
-      // the router itself enforces this when batchContext carries the list.
-      // We pass an empty array here â€” the router will exclude broken protocols
-      // via its own protocol-breaker check when preferences are present.
-      blockedTargetProtocols = []
+      // #868: carry the real OPEN/HALF_OPEN protocol breaker list (same shape
+      // as loop.ts's breakerCtx.blockedTargetProtocols) so both source and
+      // target protocol breakers are enforced in preview and live execution.
+      blockedTargetProtocols = openProtocolBreakers
     } catch (err) {
       logger.error(
         '[rebalanceTool] Breaker check failed; blocking rebalance (fail-closed)',
@@ -481,6 +485,19 @@ export const rebalanceTool = defineTool({
       // handled inside the router for preview context), so this is read-only.
       const previews: Array<Record<string, unknown>> = []
       for (const [protocol, positionsInProtocol] of byProtocol) {
+        // #868: block preview for source protocols whose breaker is OPEN,
+        // mirroring loop.ts's PROTOCOL:${protocol} check.
+        if (blockedTargetProtocols.includes(protocol)) {
+          previews.push({
+            protocol,
+            wouldRebalance: false,
+            improvement: null,
+            targetProtocol: null,
+            reason: 'blocked by circuit breaker',
+          })
+          continue
+        }
+
         const totalAmount = positionsInProtocol
           .reduce(
             (sum, p) => sum + BigInt(p.currentValue.toString().split('.')[0]),
@@ -495,7 +512,8 @@ export const rebalanceTool = defineTool({
           const comparison = await compareProtocols(
             protocol,
             totalAmount,
-            thresholds
+            thresholds,
+            blockedTargetProtocols
           )
           previews.push({
             protocol,

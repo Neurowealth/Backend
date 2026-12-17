@@ -52,6 +52,7 @@ jest.mock('../../../../src/agent/router', () => ({
 
 jest.mock('../../../../src/agent/breakerService', () => ({
   getBreakerStatusForUser: jest.fn(),
+  getOpenProtocolBreakers: jest.fn(),
 }))
 
 jest.mock('../../../../src/agent/volatilityCircuitBreaker', () => ({
@@ -62,6 +63,7 @@ jest.mock('../../../../src/strategy/service', () => ({
   loadActiveFollowsForUsers: jest.fn(() => new Map()),
   followStrategy: jest.fn(),
   unfollowStrategy: jest.fn(),
+  getActiveFollow: jest.fn(),
 }))
 
 jest.mock('../../../../src/agent/effectiveStrategy', () => ({
@@ -82,8 +84,15 @@ import {
   executeRebalanceIfNeeded,
   compareProtocols,
 } from '../../../../src/agent/router'
-import { getBreakerStatusForUser } from '../../../../src/agent/breakerService'
+import {
+  getBreakerStatusForUser,
+  getOpenProtocolBreakers,
+} from '../../../../src/agent/breakerService'
 import { isPortfolioRebalanceAllowed } from '../../../../src/agent/volatilityCircuitBreaker'
+import {
+  getActiveFollow,
+  unfollowStrategy,
+} from '../../../../src/strategy/service'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -302,6 +311,7 @@ describe('#763 â€” rebalance tool safety gates', () => {
       global: null,
       affectingYou: [],
     } as any)
+    jest.mocked(getOpenProtocolBreakers).mockResolvedValue([])
 
     jest.mocked(executeRebalanceIfNeeded).mockResolvedValue(null)
   })
@@ -424,5 +434,158 @@ describe('#763 â€” rebalance tool safety gates', () => {
       expect.objectContaining({ dryRun: true })
     )
     expect(compareProtocols).not.toHaveBeenCalled()
+  })
+
+  // #868 — Protocol-level circuit breakers in assistant rebalance
+  it('#868: excludes OPEN protocol breaker as a target in preview (no strategy context)', async () => {
+    jest.mocked(db.user.findUnique).mockResolvedValue({
+      rebalanceStrategy: null,
+      strategyConfig: {},
+      riskTolerance: null,
+      liquidityFloor: null,
+    } as any)
+    jest.mocked(getOpenProtocolBreakers).mockResolvedValue(['ProtocolB'])
+    jest.mocked(compareProtocols).mockResolvedValue({
+      shouldRebalance: true,
+      improvement: 0.9,
+      best: { name: 'ProtocolC' },
+    } as any)
+
+    const execute = executeFor('rebalance')
+    const result = await execute({}, mockCtx({ dryRun: true }))
+
+    expect(result.ok).toBe(true)
+    expect(compareProtocols).toHaveBeenCalledWith(
+      'ProtocolA',
+      '1000',
+      expect.any(Object),
+      ['ProtocolB']
+    )
+    expect((result as any).data.previews[0].targetProtocol).toBe('ProtocolC')
+  })
+
+  it('#868: passes loop.ts-compatible blockedProtocols list in strategy-context preview and live rebalance', async () => {
+    jest
+      .mocked(getOpenProtocolBreakers)
+      .mockResolvedValue(['ProtocolB', 'ProtocolC'])
+
+    const execute = executeFor('rebalance')
+    await execute({}, mockCtx({ dryRun: true }))
+    expect(executeRebalanceIfNeeded).toHaveBeenCalledWith(
+      'ProtocolA',
+      expect.any(Array),
+      expect.any(Object),
+      expect.any(Array),
+      expect.objectContaining({
+        blockedProtocols: ['ProtocolB', 'ProtocolC'],
+        dryRun: true,
+      })
+    )
+
+    jest.mocked(executeRebalanceIfNeeded).mockClear()
+    await execute({}, mockCtx({ dryRun: false }))
+    expect(executeRebalanceIfNeeded).toHaveBeenCalledWith(
+      'ProtocolA',
+      expect.any(Array),
+      expect.any(Object),
+      expect.any(Array),
+      expect.objectContaining({
+        blockedProtocols: ['ProtocolB', 'ProtocolC'],
+      })
+    )
+  })
+
+  it('#868: blocks assistant rebalance (live and preview) when source protocol breaker is OPEN', async () => {
+    jest.mocked(getOpenProtocolBreakers).mockResolvedValue(['ProtocolA'])
+
+    const execute = executeFor('rebalance')
+
+    const dryRes = await execute({}, mockCtx({ dryRun: true }))
+    expect(dryRes.ok).toBe(true)
+    expect((dryRes as any).data.previews).toEqual([
+      expect.objectContaining({
+        protocol: 'ProtocolA',
+        wouldRebalance: false,
+        reason: 'blocked by circuit breaker',
+      }),
+    ])
+    expect(executeRebalanceIfNeeded).not.toHaveBeenCalled()
+    expect(compareProtocols).not.toHaveBeenCalled()
+
+    const liveRes = await execute({}, mockCtx({ dryRun: false }))
+    expect(liveRes.ok).toBe(true)
+    expect((liveRes as any).data.rebalanced).toBe(false)
+    expect((liveRes as any).data.results).toEqual([
+      {
+        protocol: 'ProtocolA',
+        rebalanced: false,
+        reason: 'blocked by circuit breaker',
+      },
+    ])
+    expect(executeRebalanceIfNeeded).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// #869 — unfollow_strategy tool passes strategy id to unfollowStrategy
+// ---------------------------------------------------------------------------
+
+describe('#869 — unfollow_strategy tool', () => {
+  beforeEach(() => {
+    jest.clearAllMocks()
+  })
+
+  it('unfollows an active follow with a non-null publishedStrategyId', async () => {
+    jest.mocked(getActiveFollow).mockResolvedValue({
+      id: 'follow-1',
+      publishedStrategyId: 'strat-123',
+    } as any)
+    jest.mocked(unfollowStrategy).mockResolvedValue({
+      id: 'follow-1',
+      unfollowedAt: new Date(),
+    })
+
+    const execute = executeFor('unfollow_strategy')
+    const result = await execute({}, mockCtx())
+
+    expect(result).toEqual({ ok: true, data: { unfollowed: true } })
+    expect(getActiveFollow).toHaveBeenCalledWith('user-abc')
+    expect(unfollowStrategy).toHaveBeenCalledWith('user-abc', 'strat-123')
+  })
+
+  it('falls back to follow.id for an orphaned follow with null publishedStrategyId', async () => {
+    jest.mocked(getActiveFollow).mockResolvedValue({
+      id: 'follow-orphan',
+      publishedStrategyId: null,
+    } as any)
+    jest.mocked(unfollowStrategy).mockResolvedValue({
+      id: 'follow-orphan',
+      unfollowedAt: new Date(),
+    })
+
+    const execute = executeFor('unfollow_strategy')
+    const result = await execute({}, mockCtx())
+
+    expect(result).toEqual({ ok: true, data: { unfollowed: true } })
+    expect(unfollowStrategy).toHaveBeenCalledWith('user-abc', 'follow-orphan')
+  })
+
+  it('fails explicitly when the user has no active follow', async () => {
+    jest.mocked(getActiveFollow).mockResolvedValue(null)
+
+    const execute = executeFor('unfollow_strategy')
+    const result = await execute({}, mockCtx())
+
+    expect(result).toEqual({ ok: false, error: 'Active follow not found.' })
+    expect(unfollowStrategy).not.toHaveBeenCalled()
+  })
+
+  it('returns preview without mutating when dryRun is true', async () => {
+    const execute = executeFor('unfollow_strategy')
+    const result = await execute({}, mockCtx({ dryRun: true }))
+
+    expect(result).toEqual({ ok: true, data: { preview: true } })
+    expect(getActiveFollow).not.toHaveBeenCalled()
+    expect(unfollowStrategy).not.toHaveBeenCalled()
   })
 })
