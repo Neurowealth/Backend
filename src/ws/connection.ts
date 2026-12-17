@@ -46,7 +46,11 @@ import type {
   UserEventTopic,
 } from '../events/types'
 import { clientMessageSchema, type ClientMessage } from './protocol'
-import { verifySessionToken, type AuthenticatedHandshake } from './auth'
+import {
+  verifyDelegatedStreamAccess,
+  verifySessionToken,
+  type AuthenticatedHandshake,
+} from './auth'
 
 /** Close codes. 1000/1001 are RFC 6455; 44xx are this application's. */
 export const WS_CLOSE = {
@@ -234,6 +238,44 @@ export class StreamConnection {
             })
             this.sendError('unauthorized', result.message)
             this.close(WS_CLOSE.AUTH_REVOKED, 'Session revoked')
+            return
+          }
+
+          if (this.auth.delegated) {
+            const grant = await verifyDelegatedStreamAccess(
+              this.auth.viewerUserId,
+              this.auth.streamUserId
+            )
+            if (!grant.ok) {
+              logger.info(
+                '[WS] Delegated grant no longer valid — closing socket',
+                {
+                  viewerUserId: this.auth.viewerUserId,
+                  streamUserId: this.auth.streamUserId,
+                  reason: grant.message,
+                }
+              )
+              this.sendError('forbidden', grant.message)
+              this.close(WS_CLOSE.FORBIDDEN, grant.message)
+              return
+            }
+
+            const removedTopics = this.auth.allowedTopics.filter(
+              (topic) => !grant.allowedTopics.includes(topic)
+            )
+            if (removedTopics.length > 0) {
+              const message = 'Sub-account permissions changed'
+              logger.info(
+                '[WS] Delegated permissions narrowed — closing socket',
+                {
+                  viewerUserId: this.auth.viewerUserId,
+                  streamUserId: this.auth.streamUserId,
+                  removedTopics,
+                }
+              )
+              this.sendError('forbidden', message)
+              this.close(WS_CLOSE.FORBIDDEN, message)
+            }
           }
         } catch (error) {
           // A transient database blip must not disconnect a healthy client.

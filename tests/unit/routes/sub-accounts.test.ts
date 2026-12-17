@@ -5,7 +5,12 @@ import { Network } from '@prisma/client'
 import subAccountsRouter from '../../../src/routes/sub-accounts'
 import db from '../../../src/db'
 import { logger } from '../../../src/utils/logger'
+import { closeUserSockets } from '../../../src/ws/server'
 import express from 'express'
+
+jest.mock('../../../src/ws/server', () => ({
+  closeUserSockets: jest.fn(),
+}))
 
 jest.mock('../../../src/db', () => ({
   __esModule: true,
@@ -211,6 +216,10 @@ describe('SubAccount CRUD Routes', () => {
         'DEPOSIT',
         'WITHDRAW',
       ])
+      expect(closeUserSockets).toHaveBeenCalledWith(
+        'child1',
+        'Sub-account permissions changed'
+      )
     })
 
     it('should return 404 when sub-account does not exist', async () => {
@@ -267,6 +276,10 @@ describe('SubAccount CRUD Routes', () => {
 
       expect(res.status).toBe(200)
       expect(res.body.subAccount.status).toBe('REVOKED')
+      expect(closeUserSockets).toHaveBeenCalledWith(
+        'child1',
+        'Sub-account access revoked'
+      )
       expect(db.subAccount.update).toHaveBeenCalledWith({
         where: { id: 'sub1' },
         data: {
