@@ -50,6 +50,11 @@ import {
 } from '../utils/pagination'
 import { adminAuditExportQuerySchema } from '../validators/admin-audit-export'
 import { adminDlqInspectQuerySchema } from '../validators/admin-dlq-validators'
+import { validateFiatLimitPolicyLimits } from '../validators/fiat-limit-policy-validators'
+import {
+  emergencySweepBodySchema,
+  emergencySweepIdempotencyKeySchema,
+} from '../validators/treasury-validators'
 import {
   startImpersonation,
   endImpersonation,
@@ -79,6 +84,7 @@ const HIGH_RISK_ADMIN_ACTIONS = new Set([
   'DLQ_REPLAY',
   'OUTBOX_CANCEL',
   'OUTBOX_FORCE_RETRY',
+  'TREASURY_EMERGENCY_SWEEP',
 ])
 
 type AuditClient = {
@@ -1919,6 +1925,17 @@ router.put(
             'Each policy must provide non-negative numeric perTxnMax, dailyMax, monthlyMax, maxTxnsPerHour, maxTxnsPerDay and a non-empty currency',
         })
       }
+      // #914: offRampOverrides must be a strict, finite, non-negative object
+      // and the base and effective OFF_RAMP limits must keep
+      // perTxnMax <= dailyMax <= monthlyMax.
+      const limitsCheck = validateFiatLimitPolicyLimits(p)
+      if (!limitsCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          error: `Policy ${p.tier}: ${limitsCheck.error}`,
+        })
+      }
+      p.offRampOverrides = limitsCheck.offRampOverrides
     }
 
     try {
@@ -3005,35 +3022,83 @@ router.post(
         .status(401)
         .json({ success: false, error: 'Admin authentication required' })
     }
+
+    // #915: require an Idempotency-Key so a double-click or client retry can
+    // never enqueue a second CRITICAL on-chain sweep.
+    const idemKey = emergencySweepIdempotencyKeySchema.safeParse(
+      req.get('Idempotency-Key')
+    )
+    if (!idemKey.success) {
+      return res.status(400).json({
+        success: false,
+        error:
+          req.get('Idempotency-Key') === undefined
+            ? 'Idempotency-Key header is required'
+            : (idemKey.error.issues[0]?.message ?? 'Invalid Idempotency-Key'),
+      })
+    }
+
+    const parsed = emergencySweepBodySchema.safeParse(req.body ?? {})
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid emergency sweep request',
+        details: parsed.error.issues.map((issue) => ({
+          field: issue.path.join('.'),
+          message: issue.message,
+        })),
+      })
+    }
+
+    const { fromTier, toTier, asset, assetIssuer, amount, reason } = parsed.data
     try {
-      const { fromTier, toTier, asset, assetIssuer, amount, reason } = req.body
       const { executeEmergencySweep } = await import('../jobs/treasurySweep')
-      await executeEmergencySweep(
+      const result = await executeEmergencySweep(
         fromTier,
         toTier,
         asset,
         amount,
         adminAuth.name,
-        reason ?? 'manual_admin_action',
-        assetIssuer
+        reason,
+        assetIssuer,
+        { idempotencyKey: idemKey.data }
       )
-      auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'success', {
+      await auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'success', {
         fromTier,
         toTier,
         asset,
+        assetIssuer,
         amount,
+        reason,
+        sweepId: result.sweepId,
+        outboxOpId: result.outboxOpId,
+        duplicate: result.duplicate,
       })
-      res.status(201).json({
+      return res.status(result.duplicate ? 200 : 201).json({
         success: true,
-        data: { status: 'submitted' },
+        data: {
+          status: 'submitted',
+          sweepId: result.sweepId,
+          outboxOpId: result.outboxOpId,
+          duplicate: result.duplicate,
+        },
         timestamp: new Date().toISOString(),
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error'
-      auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'failure', {
+      await auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'failure', {
+        fromTier,
+        toTier,
+        asset,
+        amount,
         error: message,
       })
-      res.status(400).json({ success: false, error: message })
+      const status =
+        error instanceof Error &&
+        error.name === 'EmergencySweepIdempotencyConflictError'
+          ? 409
+          : 400
+      return res.status(status).json({ success: false, error: message })
     }
   }
 )

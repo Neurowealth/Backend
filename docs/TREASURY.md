@@ -31,6 +31,19 @@ scope `treasury:write`) or the agent circuit breaker's manual-trip path.
 Writes a distinct `AdminAuditLog` row (`action:
 'treasury.emergency_sweep'`) separate from a normal sweep's audit trail.
 
+The admin route validates its body strictly (#915): `fromTier` and `toTier`
+must be distinct `HOT`/`WARM`/`COLD` tiers, `asset` is a 1-12 character
+asset code, `assetIssuer` (optional) is a `G...` public key, `amount` is a
+positive decimal string with at most 7 decimal places, and `reason` is
+required. Anything else is rejected with `400` before a sweep row is
+written. The route also requires an `Idempotency-Key` header: the outbox key
+is derived from it (scoped to the calling admin), so a retry with the same
+key returns the original sweep (`200`, `duplicate: true`) instead of
+enqueuing a second `CRITICAL` sweep, and reusing a key for a different
+sweep returns `409`. The sweep row and its outbox op are written in one
+transaction, and the route's audit entry (`TREASURY_EMERGENCY_SWEEP`) is a
+high-risk action whose persistence is awaited.
+
 ## Signer rotation runbook
 
 1. `POST /api/admin/treasury/signer-rotations` with `treasuryAccountId`,

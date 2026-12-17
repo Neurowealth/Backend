@@ -152,7 +152,13 @@ describe('Referral Reward Vesting & Early-Withdrawal Clawback (#364)', () => {
         referralCode: { ownerUserId: 'owner-1' },
       })
 
-      await checkAndActivateOnDeposit('referred-1', 'tx-dep-1', '50', mockDb)
+      await checkAndActivateOnDeposit(
+        'referred-1',
+        'tx-dep-1',
+        '50',
+        'USDC',
+        mockDb
+      )
 
       expect(mockDb.referralRewardTranche.createMany).toHaveBeenCalledTimes(1)
       const createManyArg =

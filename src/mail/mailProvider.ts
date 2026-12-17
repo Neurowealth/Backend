@@ -161,11 +161,12 @@ export class SmtpMailProvider implements MailProvider {
       process.env.SMTP_PASS
     ) {
       try {
+        const smtpPort = this.validateSmtpPort(process.env.SMTP_PORT)
         // Nodemailer is lazily imported to avoid hard dependency
         const nodemailer = require('nodemailer')
         this.transporter = nodemailer.createTransport({
           host: process.env.SMTP_HOST,
-          port: parseInt(process.env.SMTP_PORT),
+          port: smtpPort,
           secure: process.env.SMTP_SECURE !== 'false',
           connectionTimeout: 10_000,
           socketTimeout: 10_000,
@@ -180,6 +181,19 @@ export class SmtpMailProvider implements MailProvider {
         })
       }
     }
+  }
+
+  private validateSmtpPort(portStr: string): number {
+    const port = Number.parseInt(portStr, 10)
+    if (Number.isNaN(port)) {
+      throw new Error(`Invalid SMTP_PORT: "${portStr}" is not a valid integer`)
+    }
+    if (port < 1 || port > 65535) {
+      throw new Error(
+        `Invalid SMTP_PORT: ${port} is outside valid port range (1-65535)`
+      )
+    }
+    return port
   }
 
   async send(message: MailMessage): Promise<MailSendResult> {

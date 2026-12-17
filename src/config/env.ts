@@ -1,7 +1,23 @@
 import dotenv from 'dotenv'
+import dotenv from 'dotenv'
 import { logger } from '../utils/logger'
 import { parseNumericEnv } from './numeric-env'
 dotenv.config()
+
+/**
+ * Configuration error with a machine-readable code for missing/invalid env.
+ * Codes follow the pattern: ENV_<SETTING>_<REASON>
+ * Examples: ENV_MISSING_JWT_SEED, ENV_INVALID_PORT_RANGE, ENV_MAINNET_NON_PRODUCTION
+ */
+export class ConfigError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'ConfigError'
+    this.code = code
+  }
+}
 
 function requireEnv(key: string): string {
   const value = process.env[key]
@@ -53,6 +69,7 @@ function deriveRpcUrl(network: string): string {
  * Validate all required environment variables at startup.
  * Collects ALL missing/invalid vars before throwing so the operator
  * sees every problem in a single startup failure — not one at a time.
+ * All errors use machine-readable codes for structured logging.
  */
 function validateAllRequiredEnvVars(): void {
   const requiredVars = [
@@ -68,7 +85,7 @@ function validateAllRequiredEnvVars(): void {
     'NODE_ENV',
   ]
 
-  const errors: string[] = []
+  const errors: Array<{ code: string; message: string }> = []
   const ssmManagedSecrets = new Set([
     'STELLAR_AGENT_SECRET_KEY',
     'ANTHROPIC_API_KEY',
@@ -90,7 +107,10 @@ function validateAllRequiredEnvVars(): void {
     if (expiresAt) {
       const expiry = Date.parse(expiresAt)
       if (!Number.isFinite(expiry) || expiry <= Date.now()) {
-        errors.push(`${key} is expired or has an invalid SECRET_EXPIRY_${key}`)
+        errors.push({
+          code: `ENV_EXPIRED_${key}`,
+          message: `${key} is expired or has an invalid SECRET_EXPIRY_${key}`,
+        })
       }
     }
   }
@@ -101,7 +121,10 @@ function validateAllRequiredEnvVars(): void {
       !process.env[key] &&
       !(process.env.SECRET_BACKEND === 'aws-ssm' && ssmManagedSecrets.has(key))
     ) {
-      errors.push(`Missing required environment variable: ${key}`)
+      errors.push({
+        code: `ENV_MISSING_${key}`,
+        message: `Missing required environment variable: ${key}`,
+      })
     }
   }
 
@@ -109,37 +132,45 @@ function validateAllRequiredEnvVars(): void {
   //       (represents 32 bytes, suitable for AES-256)
   const walletKey = process.env.WALLET_ENCRYPTION_KEY
   if (walletKey && !/^[0-9a-f]{64}$/i.test(walletKey)) {
-    errors.push(
-      `WALLET_ENCRYPTION_KEY is invalid: must be exactly 64 hexadecimal characters (32 bytes). ` +
-        `Got length ${walletKey.length}. Generate one with: openssl rand -hex 32`
-    )
+    errors.push({
+      code: 'ENV_INVALID_WALLET_ENCRYPTION_KEY',
+      message:
+        `WALLET_ENCRYPTION_KEY is invalid: must be exactly 64 hexadecimal characters (32 bytes). ` +
+        `Got length ${walletKey.length}. Generate one with: openssl rand -hex 32`,
+    })
   }
 
   // ── 3. JWT_SEED: must be at least 32 characters for cryptographic strength ─
   const jwtSeed = process.env.JWT_SEED
   if (jwtSeed && jwtSeed.length < 32) {
-    errors.push(
-      `JWT_SEED is too weak: must be at least 32 characters. ` +
-        `Got length ${jwtSeed.length}. Use a strong random string or generate with: openssl rand -base64 48`
-    )
+    errors.push({
+      code: 'ENV_WEAK_JWT_SEED',
+      message:
+        `JWT_SEED is too weak: must be at least 32 characters. ` +
+        `Got length ${jwtSeed.length}. Use a strong random string or generate with: openssl rand -base64 48`,
+    })
   }
 
   // ── 4. ANTHROPIC_API_KEY: must start with sk-ant- prefix ─────────────────
   const anthropicKey = process.env.ANTHROPIC_API_KEY
   if (anthropicKey && !anthropicKey.startsWith('sk-ant-')) {
-    errors.push(
-      `ANTHROPIC_API_KEY is invalid: must start with "sk-ant-". ` +
-        `Got prefix "${anthropicKey.substring(0, 7)}". Get your key from: https://console.anthropic.com/`
-    )
+    errors.push({
+      code: 'ENV_INVALID_ANTHROPIC_API_KEY',
+      message:
+        `ANTHROPIC_API_KEY is invalid: must start with "sk-ant-". ` +
+        `Got prefix "${anthropicKey.substring(0, 7)}". Get your key from: https://console.anthropic.com/`,
+    })
   }
 
   // ── 5. TWILIO_AUTH_TOKEN: must be at least 32 characters ───────────────────
   const twilioToken = process.env.TWILIO_AUTH_TOKEN
   if (twilioToken && twilioToken.length < 32) {
-    errors.push(
-      `TWILIO_AUTH_TOKEN is too short: must be at least 32 characters. ` +
-        `Got length ${twilioToken.length}. Get your token from: https://console.twilio.com/`
-    )
+    errors.push({
+      code: 'ENV_WEAK_TWILIO_AUTH_TOKEN',
+      message:
+        `TWILIO_AUTH_TOKEN is too short: must be at least 32 characters. ` +
+        `Got length ${twilioToken.length}. Get your token from: https://console.twilio.com/`,
+    })
   }
 
   // ── 6. DATABASE_URL: must be valid postgres:// connection string ────────
@@ -149,37 +180,45 @@ function validateAllRequiredEnvVars(): void {
     !databaseUrl.startsWith('postgresql://') &&
     !databaseUrl.startsWith('postgres://')
   ) {
-    errors.push(
-      `DATABASE_URL is invalid: must start with "postgresql://" or "postgres://". ` +
-        `Got: "${databaseUrl.substring(0, 20)}...". Example: postgresql://user:pass@localhost:5432/dbname`
-    )
+    errors.push({
+      code: 'ENV_INVALID_DATABASE_URL',
+      message:
+        `DATABASE_URL is invalid: must start with "postgresql://" or "postgres://". ` +
+        `Got: "${databaseUrl.substring(0, 20)}...". Example: postgresql://user:pass@localhost:5432/dbname`,
+    })
   }
 
   // ── 7. STELLAR_RPC_URL: must be valid HTTPS URL ───────────────────────────
   const stellarRpcUrl = process.env.STELLAR_RPC_URL
   if (stellarRpcUrl && !stellarRpcUrl.startsWith('https://')) {
-    errors.push(
-      `STELLAR_RPC_URL is invalid: must be a valid HTTPS URL. ` +
-        `Got: "${stellarRpcUrl}". Example: https://soroban-testnet.stellar.org`
-    )
+    errors.push({
+      code: 'ENV_INVALID_STELLAR_RPC_URL',
+      message:
+        `STELLAR_RPC_URL is invalid: must be a valid HTTPS URL. ` +
+        `Got: "${stellarRpcUrl}". Example: https://soroban-testnet.stellar.org`,
+    })
   }
 
   // ── 8. VAULT_CONTRACT_ID: must start with C (Stellar contract ID format) ──
   const vaultContractId = process.env.VAULT_CONTRACT_ID
   if (vaultContractId && !vaultContractId.startsWith('C')) {
-    errors.push(
-      `VAULT_CONTRACT_ID is invalid: must start with "C" (Stellar contract ID format). ` +
-        `Got: "${vaultContractId}". Example: CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX`
-    )
+    errors.push({
+      code: 'ENV_INVALID_VAULT_CONTRACT_ID',
+      message:
+        `VAULT_CONTRACT_ID is invalid: must start with "C" (Stellar contract ID format). ` +
+        `Got: "${vaultContractId}". Example: CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX`,
+    })
   }
 
   // ── 9. USDC_TOKEN_ADDRESS: must start with C (Stellar asset contract) ─────
   const usdcTokenAddress = process.env.USDC_TOKEN_ADDRESS
   if (usdcTokenAddress && !usdcTokenAddress.startsWith('C')) {
-    errors.push(
-      `USDC_TOKEN_ADDRESS is invalid: must start with "C" (Stellar contract ID format). ` +
-        `Got: "${usdcTokenAddress}". Example: CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX`
-    )
+    errors.push({
+      code: 'ENV_INVALID_USDC_TOKEN_ADDRESS',
+      message:
+        `USDC_TOKEN_ADDRESS is invalid: must start with "C" (Stellar contract ID format). ` +
+        `Got: "${usdcTokenAddress}". Example: CXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX`,
+    })
   }
 
   // ── 10. NODE_ENV: must be one of the known deployment environments ────────
@@ -191,14 +230,24 @@ function validateAllRequiredEnvVars(): void {
     'test',
   ] as const
   if (nodeEnv && !validNodeEnvs.includes(nodeEnv as any)) {
-    errors.push(
-      `NODE_ENV is invalid: "${nodeEnv}". Must be one of: ${validNodeEnvs.join(' | ')}`
-    )
+    errors.push({
+      code: 'ENV_INVALID_NODE_ENV',
+      message: `NODE_ENV is invalid: "${nodeEnv}". Must be one of: ${validNodeEnvs.join(' | ')}`,
+    })
   }
 
   if (errors.length > 0) {
-    const list = errors.map((e) => `  - ${e}`).join('\n')
-    throw new Error(
+    // Log each error with its code for structured observability
+    for (const err of errors) {
+      logger.error(`Configuration validation failed: ${err.code}`, {
+        code: err.code,
+        message: err.message,
+      })
+    }
+
+    const list = errors.map((e) => `  - [${e.code}] ${e.message}`).join('\n')
+    throw new ConfigError(
+      'ENV_VALIDATION_FAILED',
       `Application cannot start — environment configuration errors:\n${list}\n\n` +
         `Fix the variables above and restart the application.\n\n` +
         `Reference: See .env.example for required variables and their formats.`
@@ -217,7 +266,8 @@ function validateStellarNetwork(
   const lowerNetwork = network.toLowerCase()
 
   if (!validNetworks.includes(lowerNetwork as any)) {
-    throw new Error(
+    throw new ConfigError(
+      'ENV_INVALID_STELLAR_NETWORK',
       `Invalid STELLAR_NETWORK: "${network}". Must be one of: ${validNetworks.join(', ')}`
     )
   }
@@ -253,13 +303,15 @@ function validateKeypairNetworkMatch(
   network: 'testnet' | 'mainnet' | 'futurenet'
 ): void {
   if (!secretKey.startsWith('S')) {
-    throw new Error(
+    throw new ConfigError(
+      'ENV_INVALID_STELLAR_KEY_FORMAT',
       'STELLAR_AGENT_SECRET_KEY must start with S (invalid Stellar secret key format)'
     )
   }
 
   if (secretKey.length !== 56) {
-    throw new Error(
+    throw new ConfigError(
+      'ENV_INVALID_STELLAR_KEY_LENGTH',
       `STELLAR_AGENT_SECRET_KEY invalid length: ${secretKey.length}. Stellar keys must be 56 characters.`
     )
   }
@@ -270,10 +322,15 @@ function validateKeypairNetworkMatch(
   )
 
   if (network === 'mainnet' && env !== 'production') {
-    console.warn(
-      '\n⚠️  CRITICAL WARNING: Using MAINNET in non-production environment!\n' +
-        '⚠️  This could result in real financial loss!\n' +
-        '⚠️  Verify STELLAR_NETWORK and NODE_ENV settings immediately!\n'
+    logger.warn(
+      'MAINNET configured in non-production environment (critical safety risk)',
+      {
+        code: 'ENV_MAINNET_NON_PRODUCTION',
+        network,
+        nodeEnv: env,
+        message:
+          'Using MAINNET in non-production environment could result in real financial loss. Verify STELLAR_NETWORK and NODE_ENV settings immediately.',
+      }
     )
   }
 }

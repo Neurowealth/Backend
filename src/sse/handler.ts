@@ -27,6 +27,17 @@ export function parseSseAfterSeq(value: unknown): number | null {
   if (!/^\d+$/.test(trimmed)) return null
   const parsed = Number(trimmed)
   return Number.isSafeInteger(parsed) ? parsed : null
+ * Parse an SSE sequence cursor (`Last-Event-ID` header or `afterSeq` query param).
+ * Accepts only non-negative base-10 integer strings within JS safe integer range
+ * (`0 <= n <= Number.MAX_SAFE_INTEGER`). Returns `null` when absent or invalid.
+ */
+export function parseSafeEventSeq(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null
+  return parsed
 }
 
 export async function handleSseConnection(
@@ -156,6 +167,10 @@ export async function handleSseConnection(
   const headerSeq = parseSseAfterSeq(lastEventIdHeader)
   const querySeq = parseSseAfterSeq(afterSeqParam)
   const afterSeq = headerSeq ?? querySeq ?? 0
+  // Check Last-Event-ID or afterSeq (bounded to non-negative safe integers)
+  const parsedLastEventId = parseSafeEventSeq(req.headers['last-event-id'])
+  const parsedAfterSeq = parseSafeEventSeq(req.query.afterSeq)
+  const afterSeq = parsedLastEventId ?? parsedAfterSeq ?? 0
 
   let isReplaying = afterSeq > 0
   const liveBuffer: UserEventEnvelope[] = []
