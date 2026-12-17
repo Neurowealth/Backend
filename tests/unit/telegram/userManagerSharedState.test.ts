@@ -1,5 +1,6 @@
 import {
   TELEGRAM_LINK_CODE_TTL_MS,
+  TELEGRAM_LINK_MAX_ATTEMPTS,
   cleanupExpiredTelegramLinkCodes,
   clearTelegramUsersForTests,
   consumeLinkCode,
@@ -151,5 +152,20 @@ describe('Telegram user manager shared-state behavior (#1016)', () => {
 
     expect(await consumeLinkCode(code)).toBe('redis-chat')
     expect(await consumeLinkCode(code)).toBeNull()
+  })
+
+  it('generates at least 8-character link codes and rate-limits invalid attempts (#972)', async () => {
+    const code = await createLinkCode('entropy-chat')
+    expect(code).toMatch(/^TLG-[A-Z0-9]{8,}$/)
+
+    for (let i = 0; i < TELEGRAM_LINK_MAX_ATTEMPTS; i++) {
+      await expect(
+        linkTelegramChat('brute-chat', 'TLG-INVALID0')
+      ).rejects.toThrow('Invalid or expired link code')
+    }
+
+    await expect(linkTelegramChat('brute-chat', code)).rejects.toThrow(
+      'Too many invalid link attempts'
+    )
   })
 })

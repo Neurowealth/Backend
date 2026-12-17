@@ -13,6 +13,7 @@
  * either lowers the amount or runs the emergency sweep path. See docs/TREASURY.md.
  */
 
+import { createHash } from 'node:crypto'
 import { TreasuryTier } from '@prisma/client'
 import db from '../db'
 import { logger } from '../utils/logger'
@@ -101,7 +102,15 @@ async function planSweeps(
 
 export async function evaluateTreasuryBalances(): Promise<SweepPlan[]> {
   const plans = (await planSweeps(false)).map(
-    ({ fromTier, toTier, fromPublicKey, toPublicKey, asset, amount, reason }) => ({
+    ({
+      fromTier,
+      toTier,
+      fromPublicKey,
+      toPublicKey,
+      asset,
+      amount,
+      reason,
+    }) => ({
       fromTier,
       toTier,
       fromPublicKey,
@@ -213,11 +222,97 @@ async function runSweep(plan: SweepPlan): Promise<void> {
   })
 }
 
+export interface EmergencySweepOptions {
+  /**
+   * Caller-supplied idempotency key (the `Idempotency-Key` header). When set,
+   * the outbox key is derived from it, so a double-click or client retry
+   * resolves to the original sweep instead of enqueuing a second CRITICAL
+   * on-chain sweep (#915).
+   */
+  idempotencyKey?: string
+}
+
+export interface EmergencySweepResult {
+  sweepId: string
+  outboxOpId: string
+  /** True when the idempotency key matched an earlier sweep. */
+  duplicate: boolean
+}
+
+/** Thrown when an idempotency key is reused with a different request. */
+export class EmergencySweepIdempotencyConflictError extends Error {
+  constructor() {
+    super('Idempotency-Key was already used for a different emergency sweep')
+    this.name = 'EmergencySweepIdempotencyConflictError'
+  }
+}
+
+function emergencySweepOutboxKey(
+  triggeredBy: string,
+  idempotencyKey: string
+): string {
+  // Scope the caller's key to the triggering admin so two operators cannot
+  // collide on the same key, and hash it to keep the stored key bounded.
+  const digest = createHash('sha256')
+    .update(`${triggeredBy}:${idempotencyKey}`)
+    .digest('hex')
+  return `TREASURY_SWEEP:EMERGENCY:IDEM:${digest}`
+}
+
+function isUniqueConstraintError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === 'P2002'
+  )
+}
+
+/**
+ * Resolve an existing emergency sweep for `outboxKey`, or `null` when the key
+ * is unused. Throws when the key was used for a different sweep request.
+ */
+async function findExistingEmergencySweep(
+  outboxKey: string,
+  request: {
+    fromTier: TreasuryTier
+    toTier: TreasuryTier
+    asset: string
+    assetIssuer?: string
+    amount: string
+  }
+): Promise<EmergencySweepResult | null> {
+  const existing = await db.outboxOp.findUnique({
+    where: { idempotencyKey: outboxKey },
+  })
+  if (!existing) return null
+
+  const payload = (existing.payload ?? {}) as Record<string, unknown>
+  const samePayload =
+    payload.fromTier === request.fromTier &&
+    payload.toTier === request.toTier &&
+    payload.asset === request.asset &&
+    (payload.assetIssuer ?? undefined) === request.assetIssuer &&
+    Number(payload.amount) === Number(request.amount)
+  if (!samePayload) {
+    throw new EmergencySweepIdempotencyConflictError()
+  }
+
+  return {
+    sweepId: String(payload.sweepId),
+    outboxOpId: existing.id,
+    duplicate: true,
+  }
+}
+
 /**
  * Bypasses normal cadence, never the signing bar: no requiresApprovalAbove
  * check, ever. Always full multisig threshold — the design's "emergency
  * sweep changes cadence, never the signing bar" requirement. Triggered by
  * admin action or the circuit breaker's manual-trip path.
+ *
+ * Callers must validate their input (see `emergencySweepBodySchema`); the
+ * amount is still re-checked here so a NaN or non-positive value can never
+ * reach the outbox.
  */
 export async function executeEmergencySweep(
   fromTier: TreasuryTier,
@@ -226,8 +321,27 @@ export async function executeEmergencySweep(
   amount: string,
   triggeredBy: string,
   reason: string,
-  assetIssuer?: string
-): Promise<void> {
+  assetIssuer?: string,
+  options: EmergencySweepOptions = {}
+): Promise<EmergencySweepResult> {
+  const numericAmount = Number(amount)
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    throw new Error('Emergency sweep amount must be a positive number')
+  }
+  if (fromTier === toTier) {
+    throw new Error('Emergency sweep fromTier and toTier must differ')
+  }
+
+  const outboxKey = options.idempotencyKey
+    ? emergencySweepOutboxKey(triggeredBy, options.idempotencyKey)
+    : null
+  const request = { fromTier, toTier, asset, assetIssuer, amount }
+
+  if (outboxKey) {
+    const existing = await findExistingEmergencySweep(outboxKey, request)
+    if (existing) return existing
+  }
+
   // Resolve explicit accounts so the executor uses the caller's intended pair.
   const [fromAccount, toAccount] = await Promise.all([
     db.treasuryAccount.findFirst({
@@ -245,59 +359,85 @@ export async function executeEmergencySweep(
     )
   }
 
-  const sweep = await db.treasurySweep.create({
-    data: {
-      fromTier,
-      toTier,
-      asset,
-      amount,
-      status: 'PLANNED',
-      reason: `emergency:${reason}`,
-    } as any,
-  })
+  let created: { sweepId: string; outboxOpId: string }
+  try {
+    // The sweep row and its outbox op are written atomically: when two
+    // requests with the same key race past the lookup above, the unique
+    // outbox idempotency key rejects the second transaction and its sweep
+    // row is rolled back with it.
+    created = await db.$transaction(async (tx) => {
+      const sweep = await tx.treasurySweep.create({
+        data: {
+          fromTier,
+          toTier,
+          asset,
+          amount,
+          status: 'PLANNED',
+          reason: `emergency:${reason}`,
+        },
+      })
 
-  const op = await enqueueOutboxOp(db, {
-    idempotencyKey: `TREASURY_SWEEP:EMERGENCY:${sweep.id}`,
-    userId: 'SYSTEM',
-    kind: 'TREASURY_SWEEP',
-    actor: 'SYSTEM',
-    priority: 'CRITICAL',
-    payload: {
-      method: 'treasury_sweep',
-      fromTier,
-      toTier,
-      fromPublicKey: fromAccount.publicKey,
-      toPublicKey: toAccount.publicKey,
-      asset,
-      assetIssuer,
-      amount: Number(amount),
-      sweepId: sweep.id,
-    },
-  })
+      const op = await enqueueOutboxOp(tx, {
+        idempotencyKey: outboxKey ?? `TREASURY_SWEEP:EMERGENCY:${sweep.id}`,
+        userId: 'SYSTEM',
+        kind: 'TREASURY_SWEEP',
+        actor: 'SYSTEM',
+        priority: 'CRITICAL',
+        payload: {
+          method: 'treasury_sweep',
+          fromTier,
+          toTier,
+          fromPublicKey: fromAccount.publicKey,
+          toPublicKey: toAccount.publicKey,
+          asset,
+          assetIssuer,
+          amount: numericAmount,
+          sweepId: sweep.id,
+        },
+      })
 
-  await db.treasurySweep.update({
-    where: { id: sweep.id },
-    data: { outboxOpId: op.id, status: 'SUBMITTED' },
-  })
+      if ((op.payload as Record<string, unknown>)?.sweepId !== sweep.id) {
+        // Another request committed this key between our lookup and insert.
+        throw Object.assign(new Error('duplicate emergency sweep'), {
+          code: 'P2002',
+        })
+      }
+
+      await tx.treasurySweep.update({
+        where: { id: sweep.id },
+        data: { outboxOpId: op.id, status: 'SUBMITTED' },
+      })
+
+      return { sweepId: sweep.id, outboxOpId: op.id }
+    })
+  } catch (error) {
+    if (outboxKey && isUniqueConstraintError(error)) {
+      const existing = await findExistingEmergencySweep(outboxKey, request)
+      if (existing) return existing
+    }
+    throw error
+  }
 
   await db.adminAuditLog.create({
     data: {
       adminName: triggeredBy,
       action: 'treasury.emergency_sweep',
-      target: sweep.id,
+      target: created.sweepId,
       result: 'submitted',
       details: { fromTier, toTier, asset, amount, reason },
     },
   })
 
   logger.warn('[TreasurySweep] Emergency sweep executed', {
-    sweepId: sweep.id,
+    sweepId: created.sweepId,
     fromTier,
     toTier,
     amount,
     triggeredBy,
     reason,
   })
+
+  return { ...created, duplicate: false }
 }
 
 export function validateHysteresis(

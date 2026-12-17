@@ -122,6 +122,17 @@ describe('referralLeaderboard privacy (#908)', () => {
     expect(args.take).toBe(10)
   })
 
+  it('counts confirmed conversions in both ACTIVATED and REWARDED states (#883)', async () => {
+    await referralLeaderboard(1, 10)
+
+    const args = mockDb.referralCode.findMany.mock.calls[0][0]
+    const statusFilter = args.include._count.select.conversions.where.status
+    expect(statusFilter).toEqual({
+      in: expect.arrayContaining(['ACTIVATED', 'REWARDED']),
+    })
+    expect(statusFilter.in).toHaveLength(2)
+  })
+
   it('keeps ranks continuous across pages', async () => {
     mockDb.referralCode.findMany.mockResolvedValue([
       leaderboardRow({

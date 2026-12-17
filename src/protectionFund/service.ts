@@ -301,24 +301,31 @@ function computePositionLoss(
   lossStart: Date,
   lossEnd: Date
 ): number {
-  const relevantTxs = position.transactions.filter((tx: any) => {
-    const txDate = new Date(tx.createdAt)
-    return txDate >= lossStart && txDate <= lossEnd
-  })
+  let basisAtStart = 0
+  let inWindowNet = 0
 
-  let totalDeposited = 0
-  let totalWithdrawn = 0
-  for (const tx of relevantTxs) {
-    if (tx.type === 'DEPOSIT' || tx.type === 'INBOUND_TRANSFER') {
-      totalDeposited += Number(tx.amount)
-    } else if (tx.type === 'WITHDRAWAL') {
-      totalWithdrawn += Number(tx.amount)
+  for (const tx of position.transactions) {
+    const txDate = new Date(tx.createdAt)
+    if (txDate > lossEnd) continue
+
+    const amount = Number(tx.amount)
+    const delta =
+      tx.type === 'DEPOSIT' || tx.type === 'INBOUND_TRANSFER'
+        ? amount
+        : tx.type === 'WITHDRAWAL'
+          ? -amount
+          : 0
+
+    if (txDate <= lossStart) {
+      basisAtStart += delta
+    } else {
+      inWindowNet += delta
     }
   }
 
-  const netDeposited = totalDeposited - totalWithdrawn
+  const netBasis = Math.max(0, basisAtStart + inWindowNet)
   const currentValue = Number(position.currentValue)
-  const loss = Math.max(0, netDeposited - currentValue)
+  const loss = Math.max(0, netBasis - currentValue)
 
   return loss
 }

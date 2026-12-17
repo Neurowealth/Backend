@@ -435,18 +435,22 @@ export class TargetAllocationStrategy implements RebalanceStrategy {
     const ratio = highestTarget > 0 ? currentTarget / highestTarget : 1
 
     if (ratio < 1 - this.targetDeviationThreshold) {
-      const costs = estimateRebalanceCost({
+      const targetProtocolInfo = availableProtocols.find(
+        (p) => p.name === highestTargetProtocol
+      )
+      const cost = estimateRebalanceCost({
         fromProtocol: currentProtocol,
         toProtocol: highestTargetProtocol,
         amount: totalAmount,
-        assetDecimals: 18, // Decimal(36,18) column
-        feeSnapshot: params.feeSnapshot,
+        assetSymbol: targetProtocolInfo?.assetSymbol,
+        feeSnapshot:
+          (params.feeSnapshot as FeeSnapshot | null | undefined) ?? null,
+        sameAsset: true,
         protocolEntryExitBps: params.protocolEntryExitBps,
-        opsInRebalance: 1,
       })
 
       if (
-        costs.totalCostPct >= thresholds.maxGasPercent ||
+        cost.totalCostPct >= thresholds.maxGasPercent ||
         totalAmount === '0'
       ) {
         return {
@@ -466,9 +470,10 @@ export class TargetAllocationStrategy implements RebalanceStrategy {
         currentTarget: `${currentTarget}%`,
         highestTarget: `${highestTarget}%`,
         ratio: ratio.toFixed(2),
-        networkFeePercent: costs.networkFeePctOfAmount.toFixed(4),
-        priceImpactBps: costs.priceImpactBps,
-        totalCostPercent: costs.totalCostPct.toFixed(4),
+        networkFeePercent: cost.networkFeePctOfAmount.toFixed(4),
+        priceImpactBps: cost.priceImpactBps,
+        totalCostPercent: cost.totalCostPct.toFixed(4),
+        dataConfidence: cost.dataConfidence,
       })
 
       return {
@@ -486,7 +491,10 @@ export class TargetAllocationStrategy implements RebalanceStrategy {
           highestTarget,
           ratio,
           targets,
-          totalCostPercent: costs.totalCostPercent,
+          totalCostPercent: cost.totalCostPct,
+          costBreakdown: cost.breakdown,
+          dataConfidence: cost.dataConfidence,
+          fallbackReasons: cost.fallbackReasons,
         },
       }
     }

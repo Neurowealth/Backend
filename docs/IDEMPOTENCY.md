@@ -143,10 +143,18 @@ server will either replay the cached response or — if the first request
 genuinely failed and left no record — re-execute. The in-flight lock expires
 after 30 s so a crashed first request cannot wedge the key.
 
+When Redis is not configured (no `REDIS_URL`), the lock is taken in Postgres
+instead: the middleware inserts an `in_progress` row into
+`idempotency_records`, and the unique `(userId, idempotencyKey)` index makes
+that insert atomic. A concurrent request with the same key hits the unique
+constraint and gets the same `409`. The row expires after 30 s and is
+overwritten with the completed response when the handler finishes.
+
 ### Fail-closed stores
 
 On routes marked **Fail closed** (every financial route in the table above),
-if both Redis and Postgres are unreachable the request is rejected with
+if no lock can be taken (Redis is unreachable, or Redis is not configured and
+the Postgres lock insert fails) the request is rejected with
 `503 Service Unavailable` and `{ "error": "Idempotency store unavailable" }`.
 No handler runs; no funds move. Operational routes fail open — the handler
 runs without the dedupe guarantee.
@@ -167,6 +175,8 @@ Each row below is pinned by a test in
 | Second request while first is in-flight                           | `409 idempotency_request_in_flight`         |
 | Replay after record TTL has elapsed                               | handler re-runs                             |
 | Required route with both stores down                              | `503`                                       |
+| No Redis, healthy DB, required route                              | handler runs (DB lock)                      |
+| No Redis, second request while first is in-flight                 | `409 idempotency_request_in_flight`         |
 
 ## Client Integration Guide & Best Practices
 

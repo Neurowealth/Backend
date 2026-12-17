@@ -1431,7 +1431,7 @@ model ApprovalRequest {
   cancelledById  String?
   reason         String?
 
-  policy    ApprovalPolicy @relation(fields: [policyId], references: [id])
+  policy    ApprovalPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
   user      User           @relation("ApprovalRequestPrincipal", fields: [userId], references: [id], onDelete: Cascade)
   approvals Approval[]
 
@@ -1661,6 +1661,11 @@ model ReferralRewardTranche {
   rewardTxId             String?
   payoutError            String?
   forfeitReason          String?
+  // #885 — clawback offset reserved against this tranche's payout. Persisted
+  // before dispatch so retries never re-apply offsets; cleared if the payout
+  // terminally fails and the offsets are restored.
+  clawbackOffsetApplied  Decimal?  @db.Decimal(36, 18)
+  clawbackOffsets        Json?
   evaluatedAt            DateTime?
   createdAt              DateTime @default(now())
   updatedAt              DateTime @updatedAt

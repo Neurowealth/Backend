@@ -193,8 +193,31 @@ const RESET_ALERT_SEVERITY = 'info'
 
 // ── Measurement loads ──────────────────────────────────────────────────────────
 
-function toNumber(v: unknown): number {
-  return typeof v === 'number' ? v : parseFloat(String(v ?? '0'))
+/**
+ * Strict numeric coercion for snapshot amounts (#994). Returns null for
+ * missing (null/undefined/empty-string) and malformed (NaN, Infinity,
+ * non-numeric strings, non-numeric objects) inputs alike — callers decide
+ * whether a null is "absent" (tolerated) or "malformed" (rejected), instead of
+ * silently fabricating 0.0 or propagating NaN into breaker math.
+ */
+export function toNumber(v: unknown): number | null {
+  if (v === null || v === undefined) return null
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  if (typeof v === 'string') {
+    if (v.trim() === '') return null
+    const parsed = Number(v)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  // Prisma Decimal and other numeric-like objects stringify to a number.
+  const parsed = Number(String(v))
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+/** True when a value is absent rather than present-but-malformed. */
+function isMissingAmount(v: unknown): boolean {
+  return (
+    v === null || v === undefined || (typeof v === 'string' && v.trim() === '')
+  )
 }
 
 function toSeries(entries: Array<[number, number]>): ValuePoint[] {
@@ -260,7 +283,25 @@ async function loadValueSeries(
   }>) {
     const pos = byPosition.get(s.positionId)
     if (!pos) continue
-    const value = toNumber(s.principalAmount) + toNumber(s.yieldAmount)
+    const principal = toNumber(s.principalAmount)
+    const accrued = toNumber(s.yieldAmount)
+    // Missing amounts contribute 0; a present-but-malformed amount (NaN,
+    // Infinity, garbage string) invalidates the whole snapshot — feeding it
+    // into the loss rule would silently skew breaker decisions.
+    const malformed =
+      (!isMissingAmount(s.principalAmount) && principal === null) ||
+      (!isMissingAmount(s.yieldAmount) && accrued === null)
+    if (malformed || principal === null) {
+      if (malformed) {
+        logger.warn('[Breaker] Skipping snapshot with malformed amount', {
+          positionId: s.positionId,
+          principalAmount: s.principalAmount,
+          yieldAmount: s.yieldAmount,
+        })
+      }
+      continue
+    }
+    const value = principal + (accrued ?? 0)
     if (!Number.isFinite(value)) continue
     const t = s.snapshotAt.getTime()
     record('global', t, value)

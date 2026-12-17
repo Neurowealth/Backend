@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import {
   MaxYieldStrategy,
   TargetAllocationStrategy,
@@ -388,41 +390,44 @@ describe('TargetAllocationStrategy — riskCeiling', () => {
   })
 })
 
-// ── Issue #347 guard: prevent reintroduction of wei-based amount math ────────
-//
-// The old `estimateRebalanceCosts` stub used `parseInt(amount) / 1e18` (wei
-// assumption) which does not match Decimal(36,18) token amounts. This test
-// ensures cost estimation uses decimal-safe parsing via amountToHumanUnits.
+describe('Strategy cost model grounding (#1020)', () => {
+  it('contains no wei-based math or stubbed estimateRebalanceCosts in strategies.ts', () => {
+    const strategiesSource = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/agent/strategies.ts'),
+      'utf8'
+    )
+    expect(strategiesSource).not.toContain('estimateRebalanceCosts')
+    expect(strategiesSource).not.toMatch(/\/\s*1e18/)
+    expect(strategiesSource).not.toMatch(/parseInt\(\s*amount\s*\)/)
+  })
 
-describe('Cost estimation — no wei-based math', () => {
-  it('cost model never divides by 1e18 (wei assumption) on raw amounts', async () => {
-    // This guard is enforced by linting (eslint no-restricted-syntax).
-    // This test documents the intent: the cost model must call
-    // amountToHumanUnits(amount, decimals) which respects the asset's real
-    // decimal places, not assume ERC-20's 18.
-
-    const params: StrategyParams = {
+  it('TargetAllocationStrategy uses the grounded estimateRebalanceCost model', async () => {
+    const strategy = new TargetAllocationStrategy()
+    const decision = await strategy.analyze({
       currentProtocol: 'Blend',
-      totalAmount: '10000000000000000000000', // e.g., 10000 of a Decimal(36,18)
-      currentApy: 3.0,
-      availableProtocols: [makeProtocol({ name: 'Luma', apy: 8.0 })],
+      totalAmount: '10000000000000000000000',
+      currentApy: 5.0,
+      availableProtocols: [
+        makeProtocol({ name: 'Stellar DEX', apy: 6.0 }),
+        makeProtocol({ name: 'Blend', apy: 5.0 }),
+      ],
       thresholds: defaultThresholds,
-      userStrategyPreferences: [],
+      userStrategyPreferences: [
+        {
+          userId: 'user-1',
+          strategyName: 'TARGET_ALLOCATION',
+          targetAllocations: { Blend: 20, 'Stellar DEX': 80 },
+        },
+      ],
       feeSnapshot: {
         recommendedBaseFee: 100,
         congestionLevel: 'low',
         fetchedAt: new Date(),
       },
-      protocolEntryExitBps: { Blend: 0, Luma: 0 },
-    }
+    })
 
-    const strategy = new MaxYieldStrategy()
-    const decision = await strategy.analyze(params)
-
-    // If cost calc used parseInt(amount) / 1e18, a Decimal(36,18) value would
-    // be wildly wrong. By verifying the decision makes sense for a large amount,
-    // we confirm the math is decimal-aware. Regression test for the issue.
     expect(decision.shouldRebalance).toBe(true)
-    expect(decision.reasoning).toBeDefined()
+    expect(decision.details?.costBreakdown).toBeDefined()
+    expect(decision.details?.dataConfidence).toBe('measured')
   })
 })

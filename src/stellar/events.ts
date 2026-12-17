@@ -320,6 +320,7 @@ async function handleDepositEvent(
     user.id,
     transaction.id,
     depositData.amount,
+    depositData.assetSymbol,
     tx
   )
 

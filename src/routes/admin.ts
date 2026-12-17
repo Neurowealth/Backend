@@ -43,9 +43,18 @@ import {
 } from '../config/featureFlags'
 import { messageDeliveryService } from '../messaging'
 import { config } from '../config/env'
-import { buildPaginationMeta } from '../utils/pagination'
+import {
+  buildPaginationMeta,
+  parseLimitOffsetParams,
+  parsePageParam,
+} from '../utils/pagination'
 import { adminAuditExportQuerySchema } from '../validators/admin-audit-export'
 import { adminDlqInspectQuerySchema } from '../validators/admin-dlq-validators'
+import { validateFiatLimitPolicyLimits } from '../validators/fiat-limit-policy-validators'
+import {
+  emergencySweepBodySchema,
+  emergencySweepIdempotencyKeySchema,
+} from '../validators/treasury-validators'
 import {
   startImpersonation,
   endImpersonation,
@@ -75,6 +84,7 @@ const HIGH_RISK_ADMIN_ACTIONS = new Set([
   'DLQ_REPLAY',
   'OUTBOX_CANCEL',
   'OUTBOX_FORCE_RETRY',
+  'TREASURY_EMERGENCY_SWEEP',
 ])
 
 type AuditClient = {
@@ -1915,6 +1925,17 @@ router.put(
             'Each policy must provide non-negative numeric perTxnMax, dailyMax, monthlyMax, maxTxnsPerHour, maxTxnsPerDay and a non-empty currency',
         })
       }
+      // #914: offRampOverrides must be a strict, finite, non-negative object
+      // and the base and effective OFF_RAMP limits must keep
+      // perTxnMax <= dailyMax <= monthlyMax.
+      const limitsCheck = validateFiatLimitPolicyLimits(p)
+      if (!limitsCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          error: `Policy ${p.tier}: ${limitsCheck.error}`,
+        })
+      }
+      p.offRampOverrides = limitsCheck.offRampOverrides
     }
 
     try {
@@ -2109,7 +2130,8 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { status, kind, priority, userId, limit, offset } = req.query
+      const { status, kind, priority, userId } = req.query
+      const { limit, offset } = parseLimitOffsetParams(req.query)
       const { listOps } = await import('../outbox/service')
 
       const result = await listOps({
@@ -2117,8 +2139,8 @@ router.get(
         kind: kind as any,
         priority: priority as any,
         userId: userId as string | undefined,
-        limit: limit ? parseInt(limit as string, 10) : undefined,
-        offset: offset ? parseInt(offset as string, 10) : undefined,
+        limit,
+        offset,
       })
 
       auditLog(req, res, 'OUTBOX_LIST', 'success', {
@@ -2640,14 +2662,11 @@ router.get(
       const to = req.query.to as string | undefined
       const correlationId = req.query.correlationId as string | undefined
       const batchKey = req.query.batchKey as string | undefined
-      const page = Math.max(
-        1,
-        parseInt((req.query.page as string) ?? '1', 10) || 1
-      )
-      const limit = Math.min(
-        50,
-        Math.max(1, parseInt((req.query.limit as string) ?? '10', 10) || 10)
-      )
+      const page = parsePageParam(req.query.page)
+      const { limit } = parseLimitOffsetParams(req.query, {
+        defaultLimit: 10,
+        maxLimit: 50,
+      })
       const skip = (page - 1) * limit
 
       const where: any = {}
@@ -3003,35 +3022,83 @@ router.post(
         .status(401)
         .json({ success: false, error: 'Admin authentication required' })
     }
+
+    // #915: require an Idempotency-Key so a double-click or client retry can
+    // never enqueue a second CRITICAL on-chain sweep.
+    const idemKey = emergencySweepIdempotencyKeySchema.safeParse(
+      req.get('Idempotency-Key')
+    )
+    if (!idemKey.success) {
+      return res.status(400).json({
+        success: false,
+        error:
+          req.get('Idempotency-Key') === undefined
+            ? 'Idempotency-Key header is required'
+            : (idemKey.error.issues[0]?.message ?? 'Invalid Idempotency-Key'),
+      })
+    }
+
+    const parsed = emergencySweepBodySchema.safeParse(req.body ?? {})
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid emergency sweep request',
+        details: parsed.error.issues.map((issue) => ({
+          field: issue.path.join('.'),
+          message: issue.message,
+        })),
+      })
+    }
+
+    const { fromTier, toTier, asset, assetIssuer, amount, reason } = parsed.data
     try {
-      const { fromTier, toTier, asset, assetIssuer, amount, reason } = req.body
       const { executeEmergencySweep } = await import('../jobs/treasurySweep')
-      await executeEmergencySweep(
+      const result = await executeEmergencySweep(
         fromTier,
         toTier,
         asset,
         amount,
         adminAuth.name,
-        reason ?? 'manual_admin_action',
-        assetIssuer
+        reason,
+        assetIssuer,
+        { idempotencyKey: idemKey.data }
       )
-      auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'success', {
+      await auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'success', {
         fromTier,
         toTier,
         asset,
+        assetIssuer,
         amount,
+        reason,
+        sweepId: result.sweepId,
+        outboxOpId: result.outboxOpId,
+        duplicate: result.duplicate,
       })
-      res.status(201).json({
+      return res.status(result.duplicate ? 200 : 201).json({
         success: true,
-        data: { status: 'submitted' },
+        data: {
+          status: 'submitted',
+          sweepId: result.sweepId,
+          outboxOpId: result.outboxOpId,
+          duplicate: result.duplicate,
+        },
         timestamp: new Date().toISOString(),
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error'
-      auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'failure', {
+      await auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'failure', {
+        fromTier,
+        toTier,
+        asset,
+        amount,
         error: message,
       })
-      res.status(400).json({ success: false, error: message })
+      const status =
+        error instanceof Error &&
+        error.name === 'EmergencySweepIdempotencyConflictError'
+          ? 409
+          : 400
+      return res.status(status).json({ success: false, error: message })
     }
   }
 )
@@ -3308,8 +3375,8 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { channel, status, recipient, userId, category, limit, offset } =
-        req.query
+      const { channel, status, recipient, userId, category } = req.query
+      const { limit, offset } = parseLimitOffsetParams(req.query)
 
       const result = await messageDeliveryService.listMessages({
         channel: channel as any,
@@ -3317,8 +3384,8 @@ router.get(
         recipient: recipient as string | undefined,
         userId: userId as string | undefined,
         category: category as string | undefined,
-        limit: limit ? parseInt(limit as string, 10) : undefined,
-        offset: offset ? parseInt(offset as string, 10) : undefined,
+        limit,
+        offset,
       })
 
       auditLog(req, res, 'MESSAGES_LIST', 'success', {
@@ -3577,11 +3644,12 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { status, limit, offset } = req.query
+      const { status } = req.query
+      const { limit, offset } = parseLimitOffsetParams(req.query)
       const result = await listErasureRequests({
         status: status as any,
-        limit: limit ? parseInt(limit as string) : undefined,
-        offset: offset ? parseInt(offset as string) : undefined,
+        limit,
+        offset,
       })
 
       res.json({
@@ -3926,11 +3994,11 @@ import {
 /**
  * GET /api/admin/referrals/review
  * List referral conversions flagged for manual review.
- * Required scope: read
+ * Required scope: referrals:read
  */
 router.get(
   '/referrals/review',
-  requireAdminScope('read'),
+  requireAdminScope('referrals:read'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
@@ -3961,11 +4029,11 @@ router.get(
 /**
  * POST /api/admin/referrals/review/:id/approve
  * Approve a referral conversion after manual review.
- * Required scope: write
+ * Required scope: referrals:write
  */
 router.post(
   '/referrals/review/:id/approve',
-  requireAdminScope('write'),
+  requireAdminScope('referrals:write'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
@@ -4004,13 +4072,13 @@ router.post(
 /**
  * POST /api/admin/referrals/review/:id/reject
  * Reject a referral conversion after manual review.
- * Required scope: write
+ * Required scope: referrals:write
  *
  * Body: { rejectionReason: string }
  */
 router.post(
   '/referrals/review/:id/reject',
-  requireAdminScope('write'),
+  requireAdminScope('referrals:write'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {

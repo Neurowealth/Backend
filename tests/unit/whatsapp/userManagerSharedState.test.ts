@@ -1,4 +1,6 @@
 import {
+  WHATSAPP_OTP_LOCKOUT_BASE_MS,
+  WHATSAPP_OTP_MAX_ATTEMPTS,
   WHATSAPP_OTP_TTL_MS,
   cleanupExpiredWhatsAppOtps,
   clearUsersForTests,
@@ -62,7 +64,8 @@ class FakeRedis {
       return value
     }
     if (script.includes('pcall(cjson.decode')) {
-      const raw = this.live(key)?.value
+      const entry = this.live(key)
+      const raw = entry?.value
       if (!raw) return 0
       const record = JSON.parse(raw)
       const now = Number(args[1])
@@ -70,7 +73,20 @@ class FakeRedis {
         this.store.delete(key)
         return -1
       }
-      if (record.code !== String(args[2])) return 0
+      if (record.code !== String(args[2])) {
+        const maxAttempts = Number(args[3]) || 5
+        const attempts = (Number(record.attempts) || 0) + 1
+        if (attempts >= maxAttempts) {
+          this.store.delete(key)
+          return -2
+        }
+        record.attempts = attempts
+        this.store.set(key, {
+          value: JSON.stringify(record),
+          expiresAt: entry?.expiresAt,
+        })
+        return 0
+      }
       this.store.delete(key)
       return 1
     }
@@ -165,5 +181,55 @@ describe('WhatsApp user manager shared-state behavior (#1016)', () => {
     expect(user?.id).toBe(created.id)
     expect(user?.verified).toBe(true)
     expect(mockWallet).toHaveBeenCalledTimes(1)
+  })
+
+  it('invalidates OTP after max failed attempts and applies per-phone backoff (#1021)', async () => {
+    const base = 1_700_000_000_000
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(base)
+
+    await createOrGetUser('+15551234567')
+    const code = await generateOtp('+15551234567')
+    const wrongCode = code === '000000' ? '111111' : '000000'
+
+    for (let i = 0; i < WHATSAPP_OTP_MAX_ATTEMPTS; i++) {
+      expect(await verifyOtp('+15551234567', wrongCode)).toBe(false)
+    }
+
+    // OTP must be invalidated even when the correct code is subsequently presented
+    expect(getUserForTests('+15551234567')?.otp).toBeUndefined()
+    expect(await verifyOtp('+15551234567', code)).toBe(false)
+
+    // Even a freshly generated OTP is blocked during the lockout window
+    const freshCode = await generateOtp('+15551234567')
+    expect(await verifyOtp('+15551234567', freshCode)).toBe(false)
+
+    // Once the backoff window expires, verification succeeds
+    nowSpy.mockReturnValue(base + WHATSAPP_OTP_LOCKOUT_BASE_MS + 1)
+    expect(await verifyOtp('+15551234567', freshCode)).toBe(true)
+    expect(getUserForTests('+15551234567')?.verified).toBe(true)
+  })
+
+  it('enforces max failed attempts and lockout across Redis shared state (#1021)', async () => {
+    const redis = new FakeRedis()
+    mockGetRedisClient.mockReturnValue(redis)
+    const base = 1_700_000_000_000
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(base)
+
+    await createOrGetUser('+15551234567')
+    const code = await generateOtp('+15551234567')
+    const wrongCode = code === '000000' ? '111111' : '000000'
+
+    for (let i = 0; i < WHATSAPP_OTP_MAX_ATTEMPTS; i++) {
+      expect(await verifyOtp('+15551234567', wrongCode)).toBe(false)
+    }
+
+    // Correct code rejected because OTP was invalidated and phone is locked out
+    expect(await verifyOtp('+15551234567', code)).toBe(false)
+
+    // Fresh OTP succeeds after backoff elapses
+    const freshCode = await generateOtp('+15551234567')
+    expect(await verifyOtp('+15551234567', freshCode)).toBe(false)
+    nowSpy.mockReturnValue(base + WHATSAPP_OTP_LOCKOUT_BASE_MS + 1)
+    expect(await verifyOtp('+15551234567', freshCode)).toBe(true)
   })
 })

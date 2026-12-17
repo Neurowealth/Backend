@@ -25,7 +25,9 @@ import { StreamConnection } from '../../../src/ws/connection'
 import { deliverToLocalSubscribers, resetHub } from '../../../src/events/hub'
 import { getLatestSeq, readAfterSeq } from '../../../src/events/store'
 import type { UserEventEnvelope } from '../../../src/events/types'
+import { verifyDelegatedStreamAccess } from '../../../src/ws/auth'
 import type { AuthenticatedHandshake } from '../../../src/ws/auth'
+import { config } from '../../../src/config/env'
 
 jest.mock('../../../src/db', () => ({ __esModule: true, default: {} }))
 jest.mock('../../../src/events/store', () => ({
@@ -39,6 +41,7 @@ jest.mock('../../../src/ws/auth', () => ({
     userId: 'user-1',
     sessionId: 'session-1',
   }),
+  verifyDelegatedStreamAccess: jest.fn(),
 }))
 jest.mock('../../../src/utils/logger', () => ({
   logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
@@ -59,6 +62,7 @@ const auth: AuthenticatedHandshake = {
 class FakeSocket {
   readonly sent: any[] = []
   bufferedAmount = 0
+  closedWith: { code: number; reason: string } | null = null
   private handlers = new Map<string, (...args: any[]) => void>()
 
   on(event: string, handler: (...args: any[]) => void): this {
@@ -69,7 +73,8 @@ class FakeSocket {
     this.sent.push(JSON.parse(raw))
   }
   ping(): void {}
-  close(): void {
+  close(code = 1000, reason = ''): void {
+    this.closedWith = { code, reason }
     this.handlers.get('close')?.()
   }
   terminate(): void {}
@@ -316,6 +321,74 @@ describe('StreamConnection replay failure (#838)', () => {
     deliverToLocalSubscribers(envelope(7))
     await new Promise((resolve) => setImmediate(resolve))
     expect(socket.framesOfType('event')).toHaveLength(0)
+  })
+
+  it('closes a delegated socket when the grant is revoked (#881)', async () => {
+    jest.useFakeTimers()
+    const socket = new FakeSocket()
+    ;(verifyDelegatedStreamAccess as jest.Mock).mockResolvedValue({
+      ok: false,
+      message: 'Sub-account grant revoked',
+    })
+    const connection = new StreamConnection({
+      ws: socket as unknown as WebSocket,
+      auth: {
+        ...auth,
+        viewerUserId: 'parent-1',
+        streamUserId: 'child-1',
+        delegated: true,
+        allowedTopics: ['portfolio'],
+      },
+      onClosed: () => {},
+    })
+    opened.push(connection)
+    await connection.start()
+
+    await jest.advanceTimersByTimeAsync(config.websocket.sessionRecheckMs + 1)
+
+    expect(verifyDelegatedStreamAccess).toHaveBeenCalledWith(
+      'parent-1',
+      'child-1'
+    )
+    expect(socket.framesOfType('error')[0]).toMatchObject({
+      code: 'forbidden',
+      message: 'Sub-account grant revoked',
+    })
+    expect(socket.closedWith).toMatchObject({
+      code: 4403,
+      reason: 'Sub-account grant revoked',
+    })
+    jest.useRealTimers()
+  })
+
+  it('closes a delegated socket when its allowed topics are narrowed (#881)', async () => {
+    jest.useFakeTimers()
+    const socket = new FakeSocket()
+    ;(verifyDelegatedStreamAccess as jest.Mock).mockResolvedValue({
+      ok: true,
+      allowedTopics: ['strategies'],
+    })
+    const connection = new StreamConnection({
+      ws: socket as unknown as WebSocket,
+      auth: {
+        ...auth,
+        viewerUserId: 'parent-1',
+        streamUserId: 'child-1',
+        delegated: true,
+        allowedTopics: ['portfolio'],
+      },
+      onClosed: () => {},
+    })
+    opened.push(connection)
+    await connection.start()
+
+    await jest.advanceTimersByTimeAsync(config.websocket.sessionRecheckMs + 1)
+
+    expect(socket.closedWith).toMatchObject({
+      code: 4403,
+      reason: 'Sub-account permissions changed',
+    })
+    jest.useRealTimers()
   })
 
   it('gaps with the client cursor when the replay lookup itself fails', async () => {
