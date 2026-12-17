@@ -1,5 +1,4 @@
 import dotenv from 'dotenv'
-import dotenv from 'dotenv'
 import { logger } from '../utils/logger'
 import { parseNumericEnv } from './numeric-env'
 dotenv.config()

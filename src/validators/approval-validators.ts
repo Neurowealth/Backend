@@ -3,6 +3,10 @@ import { SubAccountPermission } from '@prisma/client'
 
 const PERMISSION_VALUES = Object.values(SubAccountPermission)
 
+export const approvalIdParamSchema = z.object({
+  id: z.string().uuid('Invalid ID format'),
+})
+
 export const approveSchema = z.object({
   note: z.string().max(500).optional(),
 })

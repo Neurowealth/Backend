@@ -291,4 +291,129 @@ describe('Support Ticket Integration Tests', () => {
     expect(replyRes.status).toBe(201)
     expect(replyRes.body.ticket.status).toBe('IN_PROGRESS')
   })
+
+  describe('Attachment reference ownership and fail-closed checks (#874)', () => {
+    const ownedRef = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const foreignRef = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+
+    afterEach(() => {
+      delete (db as any).ticketAttachment
+    })
+
+    it('fails closed with 503 on ticket creation when TicketAttachment model is absent', async () => {
+      delete (db as any).ticketAttachment
+      const app = buildApp()
+
+      const res = await request(app)
+        .post('/api/v1/support/tickets')
+        .send({
+          subject: 'Attachment test',
+          category: 'OTHER',
+          body: 'Attaching a file while model is absent',
+          attachmentRefs: [ownedRef],
+        })
+
+      expect(res.status).toBe(503)
+      expect(res.body.error).toMatch(/unavailable/i)
+    })
+
+    it('fails closed with 503 on ticket reply when TicketAttachment model is absent', async () => {
+      delete (db as any).ticketAttachment
+      const app = buildApp()
+
+      const created = await request(app).post('/api/v1/support/tickets').send({
+        subject: 'Reply attachment test',
+        category: 'OTHER',
+        body: 'Initial message without attachments',
+      })
+      expect(created.status).toBe(201)
+
+      const replyRes = await request(app)
+        .post(`/api/v1/support/tickets/${created.body.ticket.id}/reply`)
+        .send({
+          body: 'Adding attachment in reply',
+          attachmentRefs: [ownedRef],
+        })
+
+      expect(replyRes.status).toBe(503)
+      expect(replyRes.body.error).toMatch(/unavailable/i)
+    })
+
+    it('rejects foreign attachment refs with 400 when TicketAttachment model is present', async () => {
+      ;(db as any).ticketAttachment = {
+        findMany: jest.fn(async ({ where }: any) => {
+          const requested: string[] = where.id.in
+          return requested
+            .filter((id) => id === ownedRef && where.userId === mockUserId)
+            .map((id) => ({ id }))
+        }),
+      }
+      const app = buildApp()
+
+      const createRes = await request(app)
+        .post('/api/v1/support/tickets')
+        .send({
+          subject: 'Foreign attachment',
+          category: 'OTHER',
+          body: 'Trying to attach another users file',
+          attachmentRefs: [ownedRef, foreignRef],
+        })
+
+      expect(createRes.status).toBe(400)
+      expect(createRes.body.error).toMatch(/do not belong to you/i)
+
+      const validTicket = await request(app)
+        .post('/api/v1/support/tickets')
+        .send({
+          subject: 'Valid owned attachment',
+          category: 'OTHER',
+          body: 'Attaching my own file',
+          attachmentRefs: [ownedRef],
+        })
+      expect(validTicket.status).toBe(201)
+
+      const replyRes = await request(app)
+        .post(`/api/v1/support/tickets/${validTicket.body.ticket.id}/reply`)
+        .send({
+          body: 'Replying with foreign attachment',
+          attachmentRefs: [foreignRef],
+        })
+      expect(replyRes.status).toBe(400)
+      expect(replyRes.body.error).toMatch(/do not belong to you/i)
+    })
+
+    it('rejects excessive attachment refs (> 10) with 400 on create and reply', async () => {
+      ;(db as any).ticketAttachment = {
+        findMany: jest.fn(async () => []),
+      }
+      const app = buildApp()
+      const elevenRefs = Array.from(
+        { length: 11 },
+        (_, i) => `aaaaaaaa-aaaa-4aaa-8aaa-${String(i + 1).padStart(12, '0')}`
+      )
+
+      const createRes = await request(app)
+        .post('/api/v1/support/tickets')
+        .send({
+          subject: 'Too many attachments',
+          category: 'OTHER',
+          body: 'Attaching eleven files',
+          attachmentRefs: elevenRefs,
+        })
+      expect(createRes.status).toBe(400)
+
+      const created = await request(app).post('/api/v1/support/tickets').send({
+        subject: 'Reply too many',
+        category: 'OTHER',
+        body: 'Initial message',
+      })
+      const replyRes = await request(app)
+        .post(`/api/v1/support/tickets/${created.body.ticket.id}/reply`)
+        .send({
+          body: 'Eleven attachments in reply',
+          attachmentRefs: elevenRefs,
+        })
+      expect(replyRes.status).toBe(400)
+    })
+  })
 })
