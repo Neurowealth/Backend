@@ -554,8 +554,10 @@ export async function mirrorLinkedTransaction(
   payload: OutboxPayload,
   outcome: { txHash?: string; status: 'CONFIRMED' | 'FAILED' | 'CANCELLED' }
 ): Promise<void> {
-  // Protection fund payouts have no Transaction row but need balance/claim
-  // updates on confirmed delivery (#651).
+  // Protection fund payouts have no Transaction row but need a claim status
+  // update on confirmed delivery (#651). The balance is debited exactly once
+  // inside executePayout's transaction, when the claim is queued — debiting
+  // here again would double-charge the fund on every confirmation.
   if (payload.method === 'protection_fund_payout') {
     if (outcome.status === 'CONFIRMED') {
       // Exactly once per claim (#824): the claim's move to PAID is the
