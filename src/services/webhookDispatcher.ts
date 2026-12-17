@@ -1,7 +1,8 @@
-import crypto from 'node:crypto'
 import db from '../db'
 import { logger } from '../utils/logger'
+import { fullJitterDelayMs, randomUUID } from '../utils/rng'
 import { buildSignatureHeader } from '../utils/webhookSignature'
+import { validateSsrfUrl } from '../utils/ssrfGuard'
 import type { WebhookEvent } from '../validators/webhook-validators'
 import {
   isSubscriptionDeliverable,
@@ -32,33 +33,13 @@ async function sleep(ms: number): Promise<void> {
 
 function fullJitterDelay(attempt: number): number {
   const max = BASE_DELAY_MS * 2 ** (attempt - 1)
-  return Math.floor(Math.random() * max)
+  return fullJitterDelayMs(max)
 }
 
 function getSigningSecrets(sub: SubscriptionRow): string[] {
   const secrets = [sub.secret]
   if (sub.secretNext) secrets.push(sub.secretNext)
   return secrets
-}
-
-function isPrivateOrLocalUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url)
-    if (parsed.protocol !== 'https:') return true
-    const host = parsed.hostname
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-    ) {
-      return true
-    }
-    return false
-  } catch {
-    return true
-  }
 }
 
 async function moveToDeadLetter(
@@ -90,8 +71,13 @@ async function deliverOnce(
   isReplay: boolean,
   occurredAt?: string
 ): Promise<{ ok: boolean; statusCode?: number; error?: string }> {
-  if (isPrivateOrLocalUrl(sub.url)) {
-    return { ok: false, error: 'SSRF: destination URL not allowed' }
+  try {
+    await validateSsrfUrl(sub.url)
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: `SSRF: destination URL not allowed (${err?.message || 'invalid'})`,
+    }
   }
 
   const timestamp = Math.floor(Date.now() / 1000)
@@ -124,8 +110,17 @@ async function deliverOnce(
       headers,
       body: payload,
       signal: controller.signal,
+      redirect: 'manual',
     })
     clearTimeout(timer)
+
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        ok: false,
+        statusCode: res.status,
+        error: 'SSRF: redirect not allowed',
+      }
+    }
 
     if (res.ok) return { ok: true, statusCode: res.status }
     return { ok: false, statusCode: res.status, error: `HTTP ${res.status}` }
@@ -171,7 +166,7 @@ export async function deliverToSubscription(
   }
 
   const payload = JSON.stringify(payloadObj)
-  const deliveryId = crypto.randomUUID()
+  const deliveryId = randomUUID()
   const firstFailedAt = new Date()
 
   const delivery = await (db as any).webhookDelivery.create({

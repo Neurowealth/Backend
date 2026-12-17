@@ -124,6 +124,19 @@ export const mailWebhookRejectionsTotal = new client.Counter({
   registers: [register],
 })
 
+export const loggerBootstrapFallbacksTotal = new client.Counter({
+  name: 'logger_bootstrap_fallbacks_total',
+  help: 'Number of logger bootstrap events that fell back to console-only output',
+  labelNames: ['reason'] as const,
+  registers: [register],
+})
+
+export const loggerDegraded = new client.Gauge({
+  name: 'logger_degraded',
+  help: '1 when file logging is degraded and the process is using console-only logging',
+  registers: [register],
+})
+
 export const outboundNotificationDlqSize = new client.Gauge({
   name: 'outbound_notification_dlq_size',
   help: 'Current number of outbound notifications in the dead-letter queue',
@@ -1152,7 +1165,7 @@ export function recordAssistantToolCall(
 }
 
 export function recordAssistantFallback(
-  reason: 'model_error' | 'budget_exceeded' | 'schema_error'
+  reason: 'model_error' | 'budget_exceeded' | 'schema_error' | 'flag_disabled'
 ): void {
   assistantFallbackTotal.inc({ reason })
 }

@@ -8,6 +8,7 @@
  */
 
 import { OutboxOpStatus, OutboxOpRecord, OutboxPriority } from './types'
+import { randomFloat } from '../utils/rng'
 
 /**
  * Legal transitions out of each status. PENDING is re-entrant (a transient
@@ -107,14 +108,14 @@ export function sortForDispatch<
  * base * 2^(attempt - 1): the first failure (attempt 1) draws from
  * [0, base], the second from [0, 2 * base], and so on.
  *
- * `random` is injectable (defaults to Math.random) so tests can make the
+ * `random` is injectable (defaults to the centralized crypto RNG) so tests can make the
  * result deterministic.
  */
 export function computeBackoffMs(
   attempt: number,
   baseMs: number,
   maxMs: number,
-  random: () => number = Math.random
+  random: () => number = randomFloat
 ): number {
   // Exponential ceiling for this attempt, clamped to maxMs. Math.max(0, ...)
   // keeps a bad `attempt` (0 or negative) from producing a fractional power.

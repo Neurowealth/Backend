@@ -10,7 +10,13 @@ import {
   DAY_MS,
   type HistoricalFiatOrder,
   type ScheduledFiatPlanState,
+  resolveEffectivePolicy,
+  type FiatLimitPolicyConfig,
 } from '../../../src/fiat/limits'
+import {
+  offRampOverridesSchema,
+  validateFiatLimitPolicyLimits,
+} from '../../../src/validators/fiat-limit-policy-validators'
 
 describe('evaluateFiatOrder (#362)', () => {
   const now = new Date('2026-10-27T12:00:00.000Z')
@@ -459,5 +465,105 @@ describe('evaluateFiatOrder (#362)', () => {
     expect(summary.windows.daily.remaining).toBe(23000)
     expect(summary.windows.velocityHourly.used).toBe(1)
     expect(summary.windows.velocityHourly.remaining).toBe(4)
+  })
+})
+
+describe('resolveEffectivePolicy offRampOverrides (#914)', () => {
+  const base: FiatLimitPolicyConfig = {
+    tier: 'TIER_2',
+    perTxnMax: 10_000,
+    dailyMax: 20_000,
+    monthlyMax: 100_000,
+    maxTxnsPerHour: 5,
+    maxTxnsPerDay: 20,
+    currency: 'USD',
+    offRampOverrides: null,
+  }
+
+  it('applies a valid override that reduces the OFF_RAMP limit', () => {
+    const effective = resolveEffectivePolicy('TIER_2', 'OFF_RAMP', {
+      ...base,
+      offRampOverrides: { perTxnMax: 2_500, dailyMax: 5_000 },
+    })
+    expect(effective.perTxnMax).toBe(2_500)
+    expect(effective.dailyMax).toBe(5_000)
+    expect(effective.monthlyMax).toBe(100_000)
+  })
+
+  it('does not apply overrides to ON_RAMP', () => {
+    const effective = resolveEffectivePolicy('TIER_2', 'ON_RAMP', {
+      ...base,
+      offRampOverrides: { perTxnMax: 2_500 },
+    })
+    expect(effective.perTxnMax).toBe(10_000)
+  })
+
+  it('ignores malformed stored overrides instead of producing NaN limits', () => {
+    const effective = resolveEffectivePolicy('TIER_2', 'OFF_RAMP', {
+      ...base,
+      offRampOverrides: {
+        perTxnMax: 'none',
+        dailyMax: -1,
+        monthlyMax: Number.NaN,
+      } as any,
+    })
+    expect(effective.perTxnMax).toBe(10_000)
+    expect(effective.dailyMax).toBe(20_000)
+    expect(effective.monthlyMax).toBe(100_000)
+  })
+})
+
+describe('validateFiatLimitPolicyLimits (#914)', () => {
+  const limits = { perTxnMax: 100, dailyMax: 200, monthlyMax: 1000 }
+
+  it('rejects a string override', () => {
+    expect(offRampOverridesSchema.safeParse({ perTxnMax: 'abc' }).success).toBe(
+      false
+    )
+    const res = validateFiatLimitPolicyLimits({
+      ...limits,
+      offRampOverrides: { perTxnMax: 'abc' },
+    })
+    expect(res.ok).toBe(false)
+  })
+
+  it('rejects negative, non-finite and unknown keys', () => {
+    for (const offRampOverrides of [
+      { dailyMax: -1 },
+      { monthlyMax: Infinity },
+      { perTxnMax: 10, extra: 1 },
+    ]) {
+      expect(
+        validateFiatLimitPolicyLimits({ ...limits, offRampOverrides }).ok
+      ).toBe(false)
+    }
+  })
+
+  it('rejects base or effective limits out of order', () => {
+    expect(
+      validateFiatLimitPolicyLimits({ ...limits, perTxnMax: 300 }).ok
+    ).toBe(false)
+    expect(
+      validateFiatLimitPolicyLimits({
+        ...limits,
+        offRampOverrides: { dailyMax: 50 },
+      }).ok
+    ).toBe(false)
+  })
+
+  it('accepts a valid override, undefined and null', () => {
+    expect(
+      validateFiatLimitPolicyLimits({
+        ...limits,
+        offRampOverrides: { perTxnMax: 50, dailyMax: 100 },
+      })
+    ).toEqual({ ok: true, offRampOverrides: { perTxnMax: 50, dailyMax: 100 } })
+    expect(validateFiatLimitPolicyLimits(limits)).toEqual({
+      ok: true,
+      offRampOverrides: undefined,
+    })
+    expect(
+      validateFiatLimitPolicyLimits({ ...limits, offRampOverrides: null })
+    ).toEqual({ ok: true, offRampOverrides: null })
   })
 })

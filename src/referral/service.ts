@@ -31,6 +31,7 @@ import { getWalletByUserId } from '../stellar/wallet'
 import { enqueueOutboxOp } from '../outbox/service'
 import { dispatchOne } from '../outbox/dispatcher'
 import { deriveIdempotencyKey } from '../outbox/idempotency'
+import { priceForAsset } from '../tax/pricing'
 import {
   buildVestingTrancheSchedule,
   sweepVestingTranchesAndClawbacks,
@@ -507,6 +508,91 @@ export async function attributeSignup(
 }
 
 /**
+ * #364/#840 — create the vesting tranche schedule for an activated conversion.
+ * Shared by normal activation and FLAGGED approval so an admin-approved
+ * conversion is never left ACTIVATED with zero tranches (and therefore never
+ * silently skipped by the vesting sweep). `createMany` with `skipDuplicates`
+ * keeps retries and repeated approvals idempotent.
+ */
+async function createVestingTranchesForConversion(
+  database: Db,
+  conversion: {
+    id: string
+    calculatedOwnerReward?: unknown
+    calculatedReferredReward?: unknown
+  },
+  activatedAt: Date
+): Promise<void> {
+  if (
+    typeof (database as any).referralRewardTranche?.createMany !== 'function'
+  ) {
+    return
+  }
+
+  const plannedTranches = buildVestingTrancheSchedule({
+    conversionId: conversion.id,
+    activatedAt,
+    ownerRewardTotal: Number(
+      (conversion as any).calculatedOwnerReward ??
+        config.referral.ownerReward ??
+        0
+    ),
+    referredRewardTotal: Number(
+      (conversion as any).calculatedReferredReward ??
+        config.referral.referredReward ??
+        0
+    ),
+    requiresBalanceAtLeast: config.referral.minActivationDeposit,
+  })
+
+  if (plannedTranches.length > 0) {
+    await (database as any).referralRewardTranche.createMany({
+      data: plannedTranches,
+      skipDuplicates: true,
+    })
+  }
+}
+
+/**
+ * Value a deposit in units of the referral reward asset (#923).
+ *
+ * Same-asset deposits are taken at face value. Otherwise both assets are
+ * priced in USD via `priceForAsset`; when either side has no price the
+ * deposit cannot be valued and `null` is returned, which callers must treat
+ * as below the activation threshold (fail closed).
+ */
+export function depositValueInRewardAsset(
+  depositAmount: Decimal | string | number,
+  assetSymbol: string | null | undefined,
+  rewardAsset: string = config.referral.rewardAsset
+): Decimal | null {
+  let amount: Decimal
+  try {
+    amount = new Decimal(depositAmount)
+  } catch {
+    return null
+  }
+  if (!amount.isFinite() || amount.isNegative()) return null
+
+  const deposit = (assetSymbol ?? '').trim().toUpperCase()
+  const reward = rewardAsset.trim().toUpperCase()
+  if (!deposit) return null
+  if (deposit === reward) return amount
+
+  const depositPrice = priceForAsset(deposit).price
+  const rewardPrice = priceForAsset(reward).price
+  if (
+    !depositPrice ||
+    !rewardPrice ||
+    !depositPrice.greaterThan(0) ||
+    !rewardPrice.greaterThan(0)
+  ) {
+    return null
+  }
+  return amount.mul(depositPrice).div(rewardPrice)
+}
+
+/**
  * Called from the confirmed-deposit path (handleDepositEvent) INSIDE the deposit
  * DB transaction. If the depositing user has a PENDING conversion and this
  * confirmed deposit crosses the activation threshold on its own (single-deposit
@@ -521,13 +607,21 @@ export async function attributeSignup(
  * Must never throw for referral reasons: a referral bookkeeping problem must not
  * roll back the deposit itself. Any error is logged and swallowed.
  *
+ * The activation threshold (REFERRAL_MIN_ACTIVATION_DEPOSIT) is denominated in
+ * the reward asset (REFERRAL_REWARD_ASSET). A deposit in another asset is
+ * converted into the reward asset via USD prices first, and a deposit in an
+ * asset with no price is treated as below the threshold (#923) — otherwise a
+ * 10 XLM deposit would unlock the same USDC rewards as a 10 USDC one.
+ *
  * @param transactionId  the confirmed deposit Transaction.id
- * @param depositAmount  the deposit amount (asset units)
+ * @param depositAmount  the deposit amount (units of `assetSymbol`)
+ * @param assetSymbol    the deposited asset's symbol (e.g. "USDC", "XLM")
  */
 export async function checkAndActivateOnDeposit(
   referredUserId: string,
   transactionId: string,
   depositAmount: Decimal | string | number,
+  assetSymbol: string,
   database: Db = db
 ): Promise<void> {
   try {
@@ -537,12 +631,24 @@ export async function checkAndActivateOnDeposit(
     })
     if (!conversion || conversion.status !== ReferralStatus.PENDING) return
 
-    const amount = new Decimal(depositAmount)
     const threshold = new Decimal(config.referral.minActivationDeposit)
+    const valueInRewardAsset = depositValueInRewardAsset(
+      depositAmount,
+      assetSymbol
+    )
 
     // Single-deposit policy: one confirmed deposit must cross the threshold on
-    // its own. Documented in docs/REFERRAL_PROGRAM.md.
-    if (amount.lessThan(threshold)) return
+    // its own, measured in the reward asset. An unpriced asset never counts
+    // (#923). Documented in docs/REFERRAL_PROGRAM.md.
+    if (valueInRewardAsset === null || valueInRewardAsset.lessThan(threshold)) {
+      if (valueInRewardAsset === null) {
+        logger.info(
+          '[Referral] Deposit asset has no price — not counted toward activation',
+          { referredUserId, transactionId, assetSymbol }
+        )
+      }
+      return
+    }
 
     const risk = await evaluateReferralFraudRisk(
       conversion.referralCode.ownerUserId,
@@ -603,39 +709,15 @@ export async function checkAndActivateOnDeposit(
       },
     })
 
-    // #364 — Create scheduled vesting tranches when tranche table is available
-    if (
-      typeof (database as any).referralRewardTranche?.createMany === 'function'
-    ) {
-      const plannedTranches = buildVestingTrancheSchedule({
-        conversionId: conversion.id,
-        activatedAt,
-        ownerRewardTotal: Number(
-          (conversion as any).calculatedOwnerReward ??
-            config.referral.ownerReward ??
-            0
-        ),
-        referredRewardTotal: Number(
-          (conversion as any).calculatedReferredReward ??
-            config.referral.referredReward ??
-            0
-        ),
-        requiresBalanceAtLeast: config.referral.minActivationDeposit,
-      })
-
-      if (plannedTranches.length > 0) {
-        await (database as any).referralRewardTranche.createMany({
-          data: plannedTranches,
-          skipDuplicates: true,
-        })
-      }
-    }
+    await createVestingTranchesForConversion(database, conversion, activatedAt)
 
     logger.info('[Referral] Conversion activated by confirmed deposit', {
       conversionId: conversion.id,
       referredUserId,
       transactionId,
-      amount: amount.toString(),
+      amount: new Decimal(depositAmount).toString(),
+      assetSymbol,
+      valueInRewardAsset: valueInRewardAsset.toString(),
     })
   } catch (err) {
     // Never let referral bookkeeping roll back the deposit.
@@ -675,16 +757,23 @@ export async function resolveFlaggedConversion(
   }
 
   if (decision === 'approve') {
-    await db.referralConversion.update({
-      where: { id: conversionId },
-      data: {
-        status: ReferralStatus.ACTIVATED,
-        activatedAt: new Date(),
-        reviewedAt: new Date(),
-        reviewedBy: reviewerId ?? null,
-        reviewDecision: 'approved',
-      },
+    const activatedAt = new Date()
+    // #840 — approval is activation: status and tranches commit together, so a
+    // failure can never leave a conversion ACTIVATED with no payout schedule.
+    await db.$transaction(async (tx) => {
+      await tx.referralConversion.update({
+        where: { id: conversionId },
+        data: {
+          status: ReferralStatus.ACTIVATED,
+          activatedAt,
+          reviewedAt: new Date(),
+          reviewedBy: reviewerId ?? null,
+          reviewDecision: 'approved',
+        },
+      })
+      await createVestingTranchesForConversion(tx, conversion, activatedAt)
     })
+
     logger.info('[Referral] Flagged conversion approved by reviewer', {
       conversionId,
       reviewerId,
@@ -822,22 +911,23 @@ export async function payoutActivatedConversions(): Promise<{
   scanned: number
   rewarded: number
 }> {
+  let vestRes: Awaited<
+    ReturnType<typeof sweepVestingTranchesAndClawbacks>
+  > | null = null
   if (typeof (db as any).referralRewardTranche?.findMany === 'function') {
-    const vestRes = await sweepVestingTranchesAndClawbacks(new Date(), db)
-    if (vestRes.conversionsScanned > 0) {
-      return {
-        scanned: vestRes.conversionsScanned,
-        rewarded: vestRes.conversionsRewarded,
-      }
-    }
+    vestRes = await sweepVestingTranchesAndClawbacks(new Date(), db)
   }
 
+  // #840 — the vesting sweep handles conversions that have tranches. The
+  // direct payout path must still scan ACTIVATED rows with NO tranches;
+  // returning early after the sweep stranded those rows forever.
   const pending = await db.referralConversion.findMany({
     where: {
       status: ReferralStatus.ACTIVATED,
       // Skip conversions that require manual review or were rejected (#490)
       manualReviewRequired: false,
       manualReviewRejected: false,
+      tranches: { none: {} },
     },
     orderBy: { activatedAt: 'asc' },
     take: 200,
@@ -946,6 +1036,9 @@ export async function payoutActivatedConversions(): Promise<{
     const rewardTransactionIds = [
       config.referral.ownerReward > 0 ? ownerRewardTxId : null,
       config.referral.referredReward > 0 ? referredRewardTxId : null,
+      config.referral.tier2Enabled && config.referral.tier2Reward > 0
+        ? tier2RewardTxId
+        : null,
     ].filter((id): id is string => id !== null)
     if (rewardTransactionIds.length > 0) {
       const rewardTransactions = await db.transaction.findMany({
@@ -975,7 +1068,10 @@ export async function payoutActivatedConversions(): Promise<{
     })
   }
 
-  return { scanned: pending.length, rewarded }
+  return {
+    scanned: pending.length + (vestRes?.conversionsScanned ?? 0),
+    rewarded: rewarded + (vestRes?.conversionsRewarded ?? 0),
+  }
 }
 
 async function recordPayoutFailure(
@@ -1150,35 +1246,51 @@ export async function listConversionsForReview(): Promise<any[]> {
  */
 export const listFlaggedConversions = listConversionsForReview
 
+export interface ReferralLeaderboardEntry {
+  /** 1-based position across pages, so callers need no internal user id. */
+  rank: number
+  code: string
+  conversions: number
+  /** Only present when the owner explicitly opted in (#908). */
+  displayName?: string | null
+}
+
+/**
+ * Conversion states counted as "confirmed" on the leaderboard.
+ *
+ * ACTIVATED is a confirmed conversion awaiting payout; REWARDED is the same
+ * conversion after the payout sweep has paid it out. Both must count — once a
+ * conversion reaches REWARDED it stays in the referrer's total permanently.
+ */
+export const CONFIRMED_REFERRAL_STATUSES: ReferralStatus[] = [
+  ReferralStatus.ACTIVATED,
+  ReferralStatus.REWARDED,
+]
+
 /**
  * Referral leaderboard: top referrers by confirmed conversion count.
  * Returns users sorted by number of accepted referrals, paginated.
+ *
+ * #908 — this endpoint is public, so it never returns `ownerId` (an internal
+ * user UUID) and only returns a display name for users who opted in through
+ * `User.showOnReferralLeaderboard`. The query string cannot override consent.
  */
 export async function referralLeaderboard(
   page: number = 1,
-  limit: number = 20,
-  includeDisplayName: boolean = false
-): Promise<
-  {
-    ownerId: string
-    code: string
-    conversions: number
-    displayName?: string | null
-  }[]
-> {
+  limit: number = 20
+): Promise<ReferralLeaderboardEntry[]> {
   const codes = await db.referralCode.findMany({
     include: {
-      owner: includeDisplayName
-        ? {
-            select: {
-              displayName: true,
-            },
-          }
-        : false,
+      owner: {
+        select: {
+          displayName: true,
+          showOnReferralLeaderboard: true,
+        },
+      },
       _count: {
         select: {
           conversions: {
-            where: { status: 'ACTIVATED' },
+            where: { status: { in: CONFIRMED_REFERRAL_STATUSES } },
           },
         },
       },
@@ -1188,12 +1300,14 @@ export async function referralLeaderboard(
     take: limit,
   })
 
-  return codes.map((c) => ({
-    ownerId: c.ownerUserId,
+  const offset = (page - 1) * limit
+
+  return codes.map((c, index) => ({
+    rank: offset + index + 1,
     code: c.code,
     conversions: c._count.conversions,
-    ...(includeDisplayName
-      ? { displayName: (c as any).owner?.displayName ?? null }
+    ...(c.owner?.showOnReferralLeaderboard
+      ? { displayName: c.owner.displayName ?? null }
       : {}),
   }))
 }
@@ -1205,10 +1319,7 @@ export async function referralLeaderboard(
  * and status per conversion, upcoming `vestsAt`, and clawback offsets — without
  * ever exposing the referred user's balance.
  */
-export async function getReferralMeSummary(
-  userId: string,
-  database: Db = db
-) {
+export async function getReferralMeSummary(userId: string, database: Db = db) {
   const [referralCode, clawbacks] = await Promise.all([
     (database as any).referralCode.findUnique({
       where: { ownerUserId: userId },
@@ -1275,7 +1386,7 @@ export async function getReferralMeSummary(
         resolvedAt:
           cb.resolvedAt instanceof Date
             ? cb.resolvedAt.toISOString()
-            : cb.resolvedAt ?? null,
+            : (cb.resolvedAt ?? null),
       })),
     },
     conversions: conversions.map((c) => {
@@ -1297,7 +1408,7 @@ export async function getReferralMeSummary(
         activatedAt:
           c.activatedAt instanceof Date
             ? c.activatedAt.toISOString()
-            : c.activatedAt ?? null,
+            : (c.activatedAt ?? null),
         createdAt:
           c.createdAt instanceof Date
             ? c.createdAt.toISOString()
@@ -1318,7 +1429,7 @@ export async function getReferralMeSummary(
           evaluatedAt:
             t.evaluatedAt instanceof Date
               ? t.evaluatedAt.toISOString()
-              : t.evaluatedAt ?? null,
+              : (t.evaluatedAt ?? null),
         })),
         clawbacks: (Array.isArray(c.clawbacks) ? c.clawbacks : []).map(
           (cb: any) => ({

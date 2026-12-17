@@ -24,6 +24,8 @@ import {
   authenticateHandshake,
   extractActorParam,
   extractHandshakeToken,
+  verifySessionById,
+  verifySessionToken,
 } from '../../../src/ws/auth'
 import { JwtAdapter } from '../../../src/config'
 import db from '../../../src/db'
@@ -114,6 +116,37 @@ describe('authenticateHandshake', () => {
       req({ authorization: 'Bearer t' })
     )
     expect(result).toMatchObject({ ok: false, reason: 'unauthorized' })
+  })
+
+  it('rejects a revoked session on the live recheck (#904)', async () => {
+    mockDb.session.findUnique.mockResolvedValue({
+      id: 'session-1',
+      expiresAt: new Date(Date.now() + 60_000),
+      revokedAt: new Date(),
+      user: { id: PARENT, isActive: true },
+    })
+
+    await expect(verifySessionToken('t')).resolves.toMatchObject({
+      ok: false,
+      message: 'Session revoked',
+    })
+    await expect(verifySessionById('session-1')).resolves.toMatchObject({
+      ok: false,
+      message: 'Session revoked',
+    })
+  })
+
+  it('rechecks a live session by id for ticket-based streams (#904)', async () => {
+    mockDb.session.findUnique.mockResolvedValue({
+      ...activeSession(PARENT),
+      revokedAt: null,
+    })
+
+    await expect(verifySessionById('session-1')).resolves.toEqual({
+      ok: true,
+      userId: PARENT,
+      sessionId: 'session-1',
+    })
   })
 
   it('rejects a deactivated account', async () => {

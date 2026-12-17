@@ -8,9 +8,12 @@ import {
   MessageDeliveryService,
   messageDeliveryService,
 } from '../../../src/messaging/service'
+import db from '../../../src/db'
+import type { MessageDeliveryRecord } from '../../../src/messaging/types'
 import * as telegramClient from '../../../src/utils/telegram-client'
 import * as twilioClient from '../../../src/utils/twilio-client'
 import { alertingService } from '../../../src/services/alerting'
+import { config } from '../../../src/config'
 
 jest.mock('../../../src/services/alerting', () => ({
   alertingService: {
@@ -19,9 +22,16 @@ jest.mock('../../../src/services/alerting', () => ({
 }))
 
 describe('MessageDeliveryService (#493)', () => {
+  const originalLeaseMs = config.messaging.sendingLeaseMs
+
   beforeEach(() => {
     messageDeliveryService.clearStoreForTests()
+    config.messaging.sendingLeaseMs = originalLeaseMs
     jest.restoreAllMocks()
+  })
+
+  afterEach(() => {
+    config.messaging.sendingLeaseMs = originalLeaseMs
   })
 
   describe('Delivery Status Tracking', () => {
@@ -267,5 +277,277 @@ describe('MessageDeliveryService (#493)', () => {
       expect(onlyAlerts.total).toBe(1)
       expect(onlyAlerts.messages[0].category).toBe('ALERT')
     })
+  })
+
+  describe('Stale SENDING lease recovery (#834)', () => {
+    it('reclaims stale SENDING rows to PENDING and processes them on sweep', async () => {
+      config.messaging.sendingLeaseMs = 1000
+      const now = new Date()
+      const stale = new Date(now.getTime() - 5000)
+
+      await (messageDeliveryService as any).persistRecord({
+        id: 'stale-sending-1',
+        channel: 'TELEGRAM',
+        recipient: '123456789',
+        userId: null,
+        category: 'NOTIFICATION',
+        body: 'stuck in sending',
+        status: 'SENDING',
+        priority: 'NORMAL',
+        attempts: 1,
+        maxAttempts: 3,
+        nextAttemptAt: null,
+        lastError: null,
+        providerMessageId: null,
+        metadata: null,
+        fallbackChannel: null,
+        fallbackRecipient: null,
+        fallbackTriggered: false,
+        deliveredAt: null,
+        createdAt: stale,
+        updatedAt: stale,
+      })
+
+      jest.spyOn(telegramClient, 'sendTelegramMessage').mockResolvedValue({
+        ok: true,
+        messageId: 'recovered-after-crash',
+      })
+
+      const result = await messageDeliveryService.processPendingQueue(10)
+
+      expect(result.processed).toBe(1)
+      expect(result.delivered).toBe(1)
+
+      const record = await messageDeliveryService.getMessage('stale-sending-1')
+      expect(record?.status).toBe('DELIVERED')
+      expect(record?.attempts).toBe(3)
+      expect(record?.providerMessageId).toBe('recovered-after-crash')
+    })
+
+    it('does not reclaim fresh SENDING rows', async () => {
+      config.messaging.sendingLeaseMs = 10 * 60 * 1000
+      const now = new Date()
+
+      await (messageDeliveryService as any).persistRecord({
+        id: 'fresh-sending-1',
+        channel: 'TELEGRAM',
+        recipient: '123456789',
+        userId: null,
+        category: 'NOTIFICATION',
+        body: 'actively sending',
+        status: 'SENDING',
+        priority: 'NORMAL',
+        attempts: 1,
+        maxAttempts: 3,
+        nextAttemptAt: null,
+        lastError: null,
+        providerMessageId: null,
+        metadata: null,
+        fallbackChannel: null,
+        fallbackRecipient: null,
+        fallbackTriggered: false,
+        deliveredAt: null,
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      const sendSpy = jest
+        .spyOn(telegramClient, 'sendTelegramMessage')
+        .mockResolvedValue({
+          ok: true,
+          messageId: 'should-not-send',
+        })
+
+      const reclaim = await messageDeliveryService.reclaimStaleSendingMessages()
+      const processed = await messageDeliveryService.processPendingQueue(10)
+
+      expect(reclaim).toEqual({ reclaimed: 0, deadLettered: 0 })
+      expect(processed.processed).toBe(0)
+      expect(sendSpy).not.toHaveBeenCalled()
+
+      const record = await messageDeliveryService.getMessage('fresh-sending-1')
+      expect(record?.status).toBe('SENDING')
+      expect(record?.attempts).toBe(1)
+    })
+
+    it('reclaims stale SENDING rows to DEAD_LETTER when attempts are exhausted', async () => {
+      config.messaging.sendingLeaseMs = 1000
+      const now = new Date()
+      const stale = new Date(now.getTime() - 5000)
+
+      await (messageDeliveryService as any).persistRecord({
+        id: 'stale-sending-dead-letter',
+        channel: 'TELEGRAM',
+        recipient: '123456789',
+        userId: null,
+        category: 'NOTIFICATION',
+        body: 'stuck and exhausted',
+        status: 'SENDING',
+        priority: 'NORMAL',
+        attempts: 2,
+        maxAttempts: 3,
+        nextAttemptAt: null,
+        lastError: null,
+        providerMessageId: null,
+        metadata: null,
+        fallbackChannel: null,
+        fallbackRecipient: null,
+        fallbackTriggered: false,
+        deliveredAt: null,
+        createdAt: stale,
+        updatedAt: stale,
+      })
+
+      const emitSpy = jest.spyOn(alertingService, 'emit')
+      const sendSpy = jest.spyOn(telegramClient, 'sendTelegramMessage')
+
+      const reclaim = await messageDeliveryService.reclaimStaleSendingMessages()
+
+      expect(reclaim).toEqual({ reclaimed: 0, deadLettered: 1 })
+      expect(sendSpy).not.toHaveBeenCalled()
+
+      const record = await messageDeliveryService.getMessage(
+        'stale-sending-dead-letter'
+      )
+      expect(record?.status).toBe('DEAD_LETTER')
+      expect(record?.attempts).toBe(3)
+      expect(record?.nextAttemptAt).toBeNull()
+      expect(record?.lastError).toContain('attempts exhausted')
+
+      expect(emitSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          component: 'messaging',
+          title: expect.stringContaining('Dead-Lettered'),
+        }),
+        'dead_letter:stale-sending-dead-letter'
+      )
+    })
+  })
+})
+
+describe('Message delivery queue claims', () => {
+  type Delegate = typeof db.messageDelivery
+  const delegate: {
+    [Method in 'create' | 'findMany' | 'findUnique' | 'updateMany']: (
+      ...args: Parameters<Delegate[Method]>
+    ) => Promise<Awaited<ReturnType<Delegate[Method]>>>
+  } = db.messageDelivery
+  let rows: Map<string, MessageDeliveryRecord>
+  const input = {
+    channel: 'TELEGRAM' as const,
+    recipient: 'chat-id',
+    body: 'queued message',
+  }
+
+  beforeEach(() => {
+    rows = new Map()
+    messageDeliveryService.clearStoreForTests()
+    jest.spyOn(delegate, 'create').mockImplementation(async ({ data }) => {
+      const row = { ...data } as MessageDeliveryRecord
+      rows.set(row.id, row)
+      return row as Awaited<ReturnType<typeof delegate.create>>
+    })
+    jest
+      .spyOn(delegate, 'findMany')
+      .mockImplementation(
+        async () =>
+          [...rows.values()]
+            .filter((row) => row.status === 'PENDING')
+            .map((row) => ({ ...row })) as Awaited<
+            ReturnType<typeof delegate.findMany>
+          >
+      )
+    jest.spyOn(delegate, 'findUnique').mockResolvedValue(null)
+    jest
+      .spyOn(delegate, 'updateMany')
+      .mockImplementation(async ({ where, data }) => {
+        let count = 0
+        for (const row of rows.values()) {
+          if (where?.id !== undefined && row.id !== where.id) continue
+          if (row.status !== where?.status) continue
+          if (
+            where?.updatedAt instanceof Date &&
+            row.updatedAt.getTime() !== where.updatedAt.getTime()
+          )
+            continue
+          if (
+            where?.updatedAt &&
+            typeof where.updatedAt === 'object' &&
+            'lt' in where.updatedAt &&
+            where.updatedAt.lt instanceof Date &&
+            row.updatedAt >= where.updatedAt.lt
+          )
+            continue
+          Object.assign(row, data)
+          count++
+        }
+        return { count }
+      })
+    jest
+      .spyOn(messageDeliveryService, 'refreshQueueMetrics')
+      .mockResolvedValue(undefined)
+  })
+
+  afterEach(() => jest.restoreAllMocks())
+
+  it('sends each queued message once when two sweeps read the same rows', async () => {
+    const send = jest
+      .spyOn(telegramClient, 'sendTelegramMessage')
+      .mockResolvedValue({ ok: true, messageId: 'provider-id' })
+    await messageDeliveryService.send(input, { immediate: false })
+    const results = await Promise.all([
+      messageDeliveryService.processPendingQueue(),
+      messageDeliveryService.processPendingQueue(),
+    ])
+
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(results.map(({ processed }) => processed).sort()).toEqual([0, 1])
+  })
+
+  it('retries a stale claim and leaves a recent claim in flight', async () => {
+    const send = jest
+      .spyOn(telegramClient, 'sendTelegramMessage')
+      .mockResolvedValue({ ok: true, messageId: 'provider-id' })
+    const stale = await messageDeliveryService.send(input, { immediate: false })
+    const fresh = await messageDeliveryService.send(input, { immediate: false })
+    rows.set(stale.id, {
+      ...stale,
+      status: 'SENDING',
+      updatedAt: new Date(Date.now() - 6 * 60_000),
+    })
+    rows.set(fresh.id, { ...fresh, status: 'SENDING' })
+
+    await expect(
+      messageDeliveryService.processPendingQueue()
+    ).resolves.toMatchObject({
+      processed: 1,
+      delivered: 1,
+    })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(rows.get(stale.id)?.status).toBe('DELIVERED')
+    expect(rows.get(fresh.id)?.status).toBe('SENDING')
+  })
+
+  it('keeps production messages out of the in-memory store', async () => {
+    jest
+      .spyOn(telegramClient, 'sendTelegramMessage')
+      .mockResolvedValue({ ok: true, messageId: 'provider-id' })
+    const env = process.env
+    process.env = { ...env, NODE_ENV: 'production' }
+    try {
+      const messages = await Promise.all(
+        Array.from({ length: 100 }, () => messageDeliveryService.send(input))
+      )
+      expect(rows.size).toBe(100)
+      expect(messages.every((record) => record.status === 'DELIVERED')).toBe(
+        true
+      )
+      const results = await Promise.all(
+        messages.map(({ id }) => messageDeliveryService.getMessage(id))
+      )
+      expect(results.every((record) => record === null)).toBe(true)
+    } finally {
+      process.env = env
+    }
   })
 })

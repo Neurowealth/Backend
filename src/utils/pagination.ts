@@ -40,6 +40,74 @@ export function buildPaginationMeta(
   }
 }
 
+// ── Admin limit/offset parsing (#992) ──────────────────────────────────────
+//
+// Admin list endpoints historically mixed zod-validated schemas, service-side
+// clamps, and raw `parseInt` on query strings — so `limit=abc`, `limit=-5`,
+// or `limit=1e9` produced NaN, negative takes, or unbounded queries depending
+// on the route. These helpers are the single place admin routes parse
+// limit/offset/page: anything that is not a safe non-negative integer falls
+// back to the default, and limit is clamped to a hard maximum.
+
+/**
+ * Parse a query value into a safe non-negative integer, or null when the
+ * value is absent, malformed, negative, fractional, or unsafe. Rejects the
+ * partial parses `parseInt` accepts (`'10abc'`, `'10.5'`, `'1e3'`).
+ */
+export function toNonNegativeInteger(value: unknown): number | null {
+  if (value === undefined || value === null) return null
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed === '' || !/^\d+$/.test(trimmed)) return null
+    const parsed = Number(trimmed)
+    return Number.isSafeInteger(parsed) ? parsed : null
+  }
+  return null
+}
+
+export interface LimitOffsetParams {
+  limit: number
+  offset: number
+}
+
+/**
+ * Parse `limit`/`offset` query params with a shared policy: limit defaults to
+ * `defaultLimit`, is at least 1, and is hard-capped at `maxLimit`; offset
+ * defaults to `defaultOffset` and is always >= 0.
+ */
+export function parseLimitOffsetParams(
+  query: { limit?: unknown; offset?: unknown },
+  options: {
+    defaultLimit?: number
+    maxLimit?: number
+    defaultOffset?: number
+  } = {}
+): LimitOffsetParams {
+  const { defaultLimit = 50, maxLimit = 500, defaultOffset = 0 } = options
+  const rawLimit = toNonNegativeInteger(query.limit)
+  const rawOffset = toNonNegativeInteger(query.offset)
+  return {
+    limit:
+      rawLimit === null
+        ? defaultLimit
+        : Math.min(Math.max(rawLimit, 1), maxLimit),
+    offset: rawOffset === null ? defaultOffset : rawOffset,
+  }
+}
+
+/**
+ * Parse a 1-based `page` query param. Missing/malformed values fall back to
+ * `defaultPage`; `0` and negatives clamp up to 1.
+ */
+export function parsePageParam(value: unknown, defaultPage = 1): number {
+  const parsed = toNonNegativeInteger(value)
+  if (parsed === null) return defaultPage
+  return Math.max(1, parsed)
+}
+
 // ── Cursor pagination (#612) ────────────────────────────────────────────────
 //
 // Hot admin list endpoints (audit logs, transactions, deliveries) outgrew

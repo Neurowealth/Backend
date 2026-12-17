@@ -57,6 +57,55 @@ const TOPICS_BY_PERMISSION: Partial<
   MANAGE_STRATEGY: ['strategies'],
 }
 
+function topicsForPermissions(
+  permissions: SubAccountPermission[]
+): UserEventTopic[] {
+  return Array.from(
+    new Set(permissions.flatMap((p) => TOPICS_BY_PERMISSION[p] ?? []))
+  ) as UserEventTopic[]
+}
+
+export type DelegatedStreamAccessResult =
+  { ok: true; allowedTopics: UserEventTopic[] } | { ok: false; message: string }
+
+/**
+ * Re-resolve a delegated stream's grant from the database. Used both at
+ * handshake and by live WS/SSE rechecks so a revoked or narrowed sub-account
+ * grant takes effect without waiting for a reconnect.
+ *
+ * Database errors are thrown, not turned into a denial: callers decide whether
+ * a transient blip should fail closed (handshake) or keep an existing stream
+ * alive until the next check (periodic recheck).
+ */
+export async function verifyDelegatedStreamAccess(
+  viewerUserId: string,
+  streamUserId: string
+): Promise<DelegatedStreamAccessResult> {
+  const grant = await db.subAccount.findUnique({
+    where: {
+      parentUserId_childUserId: {
+        parentUserId: viewerUserId,
+        childUserId: streamUserId,
+      },
+    },
+    select: { permissions: true, status: true },
+  })
+
+  if (!grant || grant.status !== 'ACTIVE') {
+    return { ok: false, message: 'Sub-account grant revoked' }
+  }
+
+  const allowedTopics = topicsForPermissions(grant.permissions)
+  if (allowedTopics.length === 0) {
+    return {
+      ok: false,
+      message: 'Sub-account grant carries no readable topics',
+    }
+  }
+
+  return { ok: true, allowedTopics }
+}
+
 const unauthorized = (message: string): HandshakeFailure => ({
   ok: false,
   code: 4401,
@@ -103,6 +152,34 @@ export function extractActorParam(req: IncomingMessage): string | null {
   }
 }
 
+type SessionCheckResult =
+  | { ok: true; userId: string; sessionId: string }
+  | { ok: false; message: string }
+
+/**
+ * Shared live-session checks for both verification entry points below.
+ * `revokedAt` matters here: revocation sets the column rather than deleting
+ * the row, so a recheck that ignored it would never close a revoked socket or
+ * SSE stream.
+ */
+function validateSessionRecord(
+  session: {
+    id: string
+    expiresAt: Date
+    revokedAt: Date | null
+    user: { id: string; isActive: boolean }
+  } | null
+): SessionCheckResult {
+  if (!session) return { ok: false, message: 'Session not found' }
+  if (session.revokedAt) return { ok: false, message: 'Session revoked' }
+  if (session.expiresAt < new Date())
+    return { ok: false, message: 'Session expired' }
+  if (!session.user.isActive)
+    return { ok: false, message: 'User account is inactive' }
+
+  return { ok: true, userId: session.user.id, sessionId: session.id }
+}
+
 /**
  * Verify the session behind a token, exactly as requireAuth does.
  * Reused by the periodic recheck on live connections, which is why it is
@@ -110,10 +187,7 @@ export function extractActorParam(req: IncomingMessage): string | null {
  */
 export async function verifySessionToken(
   token: string
-): Promise<
-  | { ok: true; userId: string; sessionId: string }
-  | { ok: false; message: string }
-> {
+): Promise<SessionCheckResult> {
   const payload = await JwtAdapter.validateToken<{ id: string }>(token)
   if (!payload) return { ok: false, message: 'Invalid token' }
 
@@ -122,13 +196,23 @@ export async function verifySessionToken(
     include: { user: { select: { id: true, isActive: true } } },
   })
 
-  if (!session) return { ok: false, message: 'Session not found' }
-  if (session.expiresAt < new Date())
-    return { ok: false, message: 'Session expired' }
-  if (!session.user.isActive)
-    return { ok: false, message: 'User account is inactive' }
+  return validateSessionRecord(session)
+}
 
-  return { ok: true, userId: session.user.id, sessionId: session.id }
+/**
+ * Verify a live session by id. Used by the SSE recheck for ticket-based
+ * streams: the single-use ticket carries the session id but never the bearer
+ * token, so re-verification cannot replay the ticket itself.
+ */
+export async function verifySessionById(
+  sessionId: string
+): Promise<SessionCheckResult> {
+  const session = await db.session.findUnique({
+    where: { id: sessionId },
+    include: { user: { select: { id: true, isActive: true } } },
+  })
+
+  return validateSessionRecord(session)
 }
 
 /**
@@ -177,17 +261,9 @@ export async function authenticateHandshake(
   }
 
   // Delegated: the same ACTIVE-grant rule requireSubAccountPermission applies.
-  let grant
+  let grant: DelegatedStreamAccessResult
   try {
-    grant = await db.subAccount.findUnique({
-      where: {
-        parentUserId_childUserId: {
-          parentUserId: viewerUserId,
-          childUserId: actor,
-        },
-      },
-      select: { permissions: true, status: true },
-    })
+    grant = await verifyDelegatedStreamAccess(viewerUserId, actor)
   } catch (error) {
     logger.error('[WS] Sub-account lookup failed during handshake', {
       error: error instanceof Error ? error.message : String(error),
@@ -195,17 +271,11 @@ export async function authenticateHandshake(
     return forbidden('Forbidden')
   }
 
-  if (!grant || grant.status !== 'ACTIVE') {
+  if (!grant.ok) {
     return forbidden('No active sub-account grant for the requested actor')
   }
 
-  const allowedTopics = Array.from(
-    new Set(grant.permissions.flatMap((p) => TOPICS_BY_PERMISSION[p] ?? []))
-  ) as UserEventTopic[]
-
-  if (allowedTopics.length === 0) {
-    return forbidden('Sub-account grant carries no readable topics')
-  }
+  const allowedTopics = grant.allowedTopics
 
   logger.info('[WS] Delegated stream access granted', {
     parentUserId: viewerUserId,

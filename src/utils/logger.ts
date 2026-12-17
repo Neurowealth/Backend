@@ -4,18 +4,68 @@ import * as path from 'path'
 import { trace } from '@opentelemetry/api'
 import { getCorrelationId } from './correlation'
 
-// Ensure logs directory exists with fail-safe handling
+export type LoggerBootstrapFallbackReason =
+  'logs_dir_create_failed' | 'file_transport_failed'
+
+/**
+ * Emit a structured, scrubbed bootstrap warning when the logger cannot attach
+ * its file transports. The logger itself may not be usable yet, so this writes
+ * a single JSON record to stderr and surfaces a Prometheus signal for alerting.
+ */
+export function emitLoggerBootstrapFallback(
+  reason: LoggerBootstrapFallbackReason,
+  error: unknown,
+  message: string
+): void {
+  const safeError =
+    error instanceof Error
+      ? {
+          name: error.name,
+          message: redactSensitiveData(error.message),
+          ...(error.stack && { stack: redactSensitiveData(error.stack) }),
+        }
+      : { message: redactSensitiveData(String(error)) }
+
+  const payload = scrubPayload({
+    level: 'error',
+    timestamp: new Date().toISOString(),
+    component: 'logger',
+    event: 'logger.bootstrap_fallback',
+    reason,
+    fallback: 'console-only',
+    message: redactSensitiveData(message),
+    error: safeError,
+  })
+
+  try {
+    console.error(JSON.stringify(payload))
+  } catch {
+    // Last-resort fallback if even JSON serialization/console fails.
+  }
+
+  try {
+    // Lazy require avoids a hard bootstrap dependency on prom-client and keeps
+    // this helper testable in environments where metrics are not initialised.
+    const metrics = require('./metrics')
+    metrics.loggerBootstrapFallbacksTotal?.inc({ reason })
+    metrics.loggerDegraded?.set(1)
+  } catch {
+    // Metrics are best-effort during bootstrap.
+  }
+}
+
+// Ensure logs directory exists with fail-safe handling. The structured
+// fallback is emitted later, once the scrubbing helpers are initialised.
 const logsDir = path.join(process.cwd(), 'logs')
+let logsDirBootstrapError: unknown
+let logsDirCreated = false
 try {
   if (!fs.existsSync(logsDir)) {
     fs.mkdirSync(logsDir, { recursive: true })
   }
+  logsDirCreated = true
 } catch (error) {
-  // If we can't create logs directory, fall back to console-only logging
-  console.error(
-    '[Logger] Failed to create logs directory, using console-only:',
-    error
-  )
+  logsDirBootstrapError = error
 }
 
 // Deny-list field keys (matched case-insensitively anywhere in the key name)
@@ -282,6 +332,14 @@ const logLevel =
   (process.env.NODE_ENV === 'production' ? 'info' : 'debug')
 const isProduction = process.env.NODE_ENV === 'production'
 
+if (!logsDirCreated) {
+  emitLoggerBootstrapFallback(
+    'logs_dir_create_failed',
+    logsDirBootstrapError,
+    'Failed to create logs directory, using console-only logging'
+  )
+}
+
 // Create base transports array
 const transports: winston.transport[] = [
   new winston.transports.Console({
@@ -295,7 +353,11 @@ const transports: winston.transport[] = [
 ]
 
 // Add file transports only if logs directory is writable
-if (fs.existsSync(logsDir) && fs.statSync(logsDir).isDirectory()) {
+if (
+  logsDirCreated &&
+  fs.existsSync(logsDir) &&
+  fs.statSync(logsDir).isDirectory()
+) {
   try {
     // Error log with rotation
     transports.push(
@@ -338,7 +400,11 @@ if (fs.existsSync(logsDir) && fs.statSync(logsDir).isDirectory()) {
       })
     )
   } catch (error) {
-    console.error('[Logger] Failed to add file transports:', error)
+    emitLoggerBootstrapFallback(
+      'file_transport_failed',
+      error,
+      'Failed to add file transports, using console-only logging'
+    )
   }
 }
 

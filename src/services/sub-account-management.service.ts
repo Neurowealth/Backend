@@ -1,5 +1,6 @@
 import { Prisma, SubAccountPermission } from '@prisma/client'
 import db from '../db'
+import { closeUserSockets } from '../ws/server'
 import { BulkSubAccountOp } from '../validators/sub-account-bulk-validators'
 
 type Database = typeof db | Prisma.TransactionClient
@@ -86,10 +87,27 @@ export async function updateSubAccount(
     throw new SubAccountManagementError('Sub-account not found', 404)
   if (subAccount.parentUserId !== parentUserId)
     throw new SubAccountManagementError('Forbidden', 403)
-  return database.subAccount.update({
+  const updated = await database.subAccount.update({
     where: { id: subAccount.id },
     data: input,
   })
+
+  // Stream access is decided from the grant at handshake time, so a live
+  // delegated WS/SSE connection must be closed immediately when the grant is
+  // revoked or its permissions change. Limits-only updates do not affect
+  // readable topics and should leave streams alone.
+  const revoked =
+    updated.status === 'REVOKED' ||
+    (typeof input.status === 'string' && input.status === 'REVOKED')
+  const permissionsChanged = input.permissions !== undefined
+  if (revoked || permissionsChanged) {
+    closeUserSockets(
+      updated.childUserId,
+      revoked ? 'Sub-account access revoked' : 'Sub-account permissions changed'
+    )
+  }
+
+  return updated
 }
 
 export async function applySubAccountOperation(

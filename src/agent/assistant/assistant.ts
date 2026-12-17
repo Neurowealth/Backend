@@ -26,7 +26,8 @@ import {
   validateProposedToolCall,
 } from './planner'
 import { appendConversationTurn, getConversationHistory } from './memory'
-import { checkBudget, recordSpend } from './budget'
+import { checkBudget, settleBudget } from './budget'
+import { isFeatureEnabled } from '../../config/featureFlags'
 import {
   clearPendingToolConfirmation,
   getPendingToolConfirmation,
@@ -208,17 +209,16 @@ function toolResultBlock(
  */
 async function runPlannerLoop(
   req: AssistantRequest,
-  history: Awaited<ReturnType<typeof getConversationHistory>>
+  history: Awaited<ReturnType<typeof getConversationHistory>>,
+  onTokensUsed: (tokens: number) => void
 ): Promise<AssistantReply> {
   const messages = buildAnthropicMessages(history, req.message)
-  let totalTokens = 0
 
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const result = await callModel(messages)
-    totalTokens += result.usage.inputTokens + result.usage.outputTokens
+    onTokensUsed(result.usage.inputTokens + result.usage.outputTokens)
 
     if (result.toolCalls.length === 0) {
-      recordSpend(req.userId, totalTokens)
       const text = result.text ?? "I'm not sure how to help with that yet."
       await appendConversationTurn(req.channel, req.userId, {
         role: 'user',
@@ -285,8 +285,6 @@ async function runPlannerLoop(
         callId,
       })
 
-      recordSpend(req.userId, totalTokens)
-
       const previewText = preview.ok
         ? `Preview: ${JSON.stringify(preview.data)}`
         : `I couldn't prepare that: ${preview.error}`
@@ -342,7 +340,6 @@ async function runPlannerLoop(
 
   // Exhausted the round budget without a final answer — ground out rather
   // than looping forever.
-  recordSpend(req.userId, totalTokens)
   const text =
     "I gathered some information but couldn't finish that request. Could you rephrase it?"
   await appendConversationTurn(req.channel, req.userId, {
@@ -422,7 +419,27 @@ export async function handleAssistantMessage(
     return handleConfirmationReply(req)
   }
 
-  const budgetCheck = checkBudget(req.userId, ESTIMATED_TOKENS_PER_CALL)
+  // #907 — operators can disable autonomous tool invocation per environment
+  // (production defaults to off) without a redeploy. A confirmation reply is
+  // still honoured above: it executes an action the user already approved,
+  // not a model-proposed one. With the flag off, never reach the planner or
+  // any tool — degrade to the rule-based-command reply instead.
+  if (
+    !isFeatureEnabled('ai_assistant_tool_calling', { entityId: req.userId })
+  ) {
+    recordAssistantFallback('flag_disabled')
+    logger.info('[Assistant] Tool calling disabled by feature flag', {
+      userId: req.userId,
+      channel: req.channel,
+    })
+    return {
+      text: 'The conversational assistant is currently unavailable. Please use a specific command (e.g. "balance", "deposit 10"), or try again shortly.',
+      usedFallback: true,
+    }
+  }
+
+  const reservedTokens = MAX_ROUNDS * ESTIMATED_TOKENS_PER_CALL
+  const budgetCheck = checkBudget(req.userId, reservedTokens)
   if (!budgetCheck.allowed) {
     recordAssistantFallback('budget_exceeded')
     logger.warn('[Assistant] Budget exceeded, degrading', {
@@ -435,9 +452,14 @@ export async function handleAssistantMessage(
     }
   }
 
+  let actualTokens = 0
+  const onTokensUsed = (tokens: number) => {
+    actualTokens += tokens
+  }
+
   try {
     const history = await getConversationHistory(req.channel, req.userId)
-    return await runPlannerLoop(req, history)
+    return await runPlannerLoop(req, history, onTokensUsed)
   } catch (error) {
     if (error instanceof PlannerUnavailableError) {
       recordAssistantFallback('model_error')
@@ -454,6 +476,10 @@ export async function handleAssistantMessage(
     return {
       text: 'Something went wrong on my end. Please try again shortly.',
       usedFallback: true,
+    }
+  } finally {
+    if (budgetCheck.reservation) {
+      settleBudget(budgetCheck.reservation, actualTokens)
     }
   }
 }

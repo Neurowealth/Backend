@@ -17,11 +17,12 @@ export async function getReferralLeaderboard(
   try {
     const page = Math.max(1, Number(req.query.page) || 1)
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20))
-    const displayName = req.query.displayName === 'true'
+    // #908 — display names are opt-in per user; a query parameter must never
+    // reveal them. `?displayName=` is intentionally ignored.
     res.json({
       page,
       limit,
-      leaderboard: await referralLeaderboard(page, limit, displayName),
+      leaderboard: await referralLeaderboard(page, limit),
     })
   } catch (error) {
     logger.error('[Referral] Failed to load leaderboard:', error)

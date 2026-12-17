@@ -155,8 +155,7 @@ export const corsMiddleware = corsHandler
  * Startup CORS validation. Fails fast — before the server accepts traffic — when
  * a production or staging deployment cannot enforce an allowlist.
  *
- * Called by both entrypoints: `src/index.ts` (the deployed server) and
- * `src/app.ts`.
+ * Called by the server entrypoint, `src/index.ts`, at boot.
  */
 export function validateCorsConfig(
   policy: CorsOriginPolicy = originPolicy
@@ -192,15 +191,6 @@ export function validateCorsConfig(
   }
 }
 
-/**
- * Legacy CORS setup helper, retained for the src/app.ts entrypoint.
- * The src/index.ts entrypoint wires corsMiddleware directly instead.
- */
-export function setupCors(app: express.Application): void {
-  validateCorsConfig()
-  app.use(corsMiddleware)
-}
-
 // ── Content-type restrictions ────────────────────────────────────────────────────
 
 const DISALLOWED_CONTENT_TYPES = [
@@ -220,7 +210,7 @@ export function createContentTypeRestrictionMiddleware(options?: {
 
   return (req: Request, res: Response, next: NextFunction): void => {
     // Skip if route has opted out of content-type restrictions
-    if ((req as any).allowUrlEncoded) {
+    if (req.allowUrlEncoded) {
       return next()
     }
 
@@ -296,12 +286,17 @@ export const urlencodedBodyParser = express.urlencoded({
  * this converts those into a consistent JSON response.
  */
 export function payloadSizeErrorHandler(
-  err: any,
+  err: unknown,
   _req: Request,
   res: Response,
   next: NextFunction
 ): void {
-  if (err.type === 'entity.too.large') {
+  if (
+    err &&
+    typeof err === 'object' &&
+    'type' in err &&
+    (err as { type?: unknown }).type === 'entity.too.large'
+  ) {
     recordRejectedRequest('oversized')
     res.status(413).json({
       success: false,
@@ -320,7 +315,7 @@ export function payloadSizeErrorHandler(
 export function allowBodySizeOverride(limit: string) {
   return (req: Request, _res: Response, next: NextFunction) => {
     // Store the override limit on the request for the body parser to use
-    ;(req as any).bodySizeLimitOverride = limit
+    req.bodySizeLimitOverride = limit
     next()
   }
 }
