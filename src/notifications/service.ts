@@ -4,6 +4,7 @@
  */
 
 import db from '../db'
+import type { Prisma } from '@prisma/client'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { logger } from '../utils/logger'
 import {
@@ -506,6 +507,66 @@ export async function getDeliveryStatus(
   return [...byKey.values()]
 }
 
+// Keys that must never reach the audit trail even if a caller stuffs them
+// into preference metadata (#995).
+const SENSITIVE_METADATA_KEY =
+  /secret|token|password|authorization|api[_-]?key|credential/i
+
+function sanitizeAuditValue(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet()
+): unknown {
+  if (
+    value === undefined ||
+    typeof value === 'function' ||
+    typeof value === 'symbol'
+  ) {
+    return undefined
+  }
+  if (value instanceof Date) return value.toISOString()
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return undefined
+    seen.add(value)
+    return value
+      .map((v) => sanitizeAuditValue(v, seen))
+      .filter((v) => v !== undefined)
+  }
+  if (value !== null && typeof value === 'object') {
+    if (seen.has(value)) return undefined
+    seen.add(value)
+    const out: Record<string, unknown> = {}
+    for (const [key, v] of Object.entries(value)) {
+      if (SENSITIVE_METADATA_KEY.test(key)) continue
+      const sanitized = sanitizeAuditValue(v, seen)
+      if (sanitized !== undefined) out[key] = sanitized
+    }
+    return out
+  }
+  return value
+}
+
+/**
+ * #995 — audit metadata is persisted as JSON. Strip non-serializable values
+ * (undefined, functions, symbols), redact secret-looking keys, and round-trip
+ * through JSON so only a `Prisma.InputJsonValue`-safe shape is written.
+ */
+export function sanitizeAuditMetadata(
+  metadata: Record<string, unknown> | undefined
+): Prisma.InputJsonValue | undefined {
+  if (metadata === undefined) return undefined
+  try {
+    const sanitized = sanitizeAuditValue(metadata)
+    const json = JSON.stringify(sanitized)
+    if (json === undefined) return undefined
+    return JSON.parse(json) as Prisma.InputJsonValue
+  } catch {
+    logger.warn(
+      '[Notifications] Dropping non-serializable preference audit metadata'
+    )
+    return undefined
+  }
+}
+
 /**
  * Log preference change to audit trail
  */
@@ -522,7 +583,7 @@ async function logPreferenceChange(
       newValue: log.newValue,
       changedBy: log.changedBy,
       changedAt: new Date(),
-      metadata: log.metadata as any,
+      metadata: sanitizeAuditMetadata(log.metadata),
     },
   })
 }
@@ -542,16 +603,36 @@ export async function getPreferenceAuditLog(
   return logs as NotificationPreferenceAuditLog[]
 }
 
+function isValidTimeZone(timezone: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone })
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
- * Get current hour in a specific timezone
+ * Get current hour (0-23) in a specific timezone (#996).
+ *
+ * Invalid IANA timezones fall back to UTC rather than throwing inside
+ * `Intl.DateTimeFormat`, and any unexpected formatted output falls back to
+ * the UTC hour so quiet-hours logic never sees NaN. `hourCycle: 'h23'`
+ * guarantees a 0-23 range (hour12 formatting can emit "24" at midnight).
  */
-function getHourInTimezone(date: Date, timezone: string): number {
-  return parseInt(
-    new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
+export function getHourInTimezone(date: Date, timezone: string): number {
+  const tz =
+    typeof timezone === 'string' && isValidTimeZone(timezone) ? timezone : 'UTC'
+  try {
+    const formatted = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
       hour: 'numeric',
-      hour12: false,
-    }).format(date),
-    10
-  )
+      hourCycle: 'h23',
+    }).format(date)
+    const hour = parseInt(formatted, 10)
+    if (!Number.isNaN(hour) && hour >= 0 && hour <= 23) return hour
+  } catch {
+    // fall through to UTC
+  }
+  return date.getUTCHours()
 }
