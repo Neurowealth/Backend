@@ -12,12 +12,15 @@ import { safeEqual } from '../utils/safeCompare'
 
 const router = Router()
 
+/**
+ * Public liveness probe. Deliberately minimal: no `version` or `environment`,
+ * since those aid fingerprinting and this endpoint is unauthenticated. The
+ * authenticated `/deep` probe below reports `version` for operators.
+ */
 router.get('/', (req: Request, res: Response) => {
   res.status(200).json({
     status: 'ok',
     timestamp: new Date().toISOString(),
-    version: pkg.version || '1.0.0',
-    environment: process.env.NODE_ENV || 'development',
   })
 })
 

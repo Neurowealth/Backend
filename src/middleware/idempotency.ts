@@ -28,7 +28,10 @@ interface IdempotencyRecord {
 }
 
 const LOCK_TTL_MS = 30_000
-const IDEM_MAX_BODY_BYTES = parseInt(process.env.IDEM_MAX_BODY_BYTES || '65536')
+const IDEM_MAX_BODY_BYTES = parseInt(
+  process.env.IDEM_MAX_BODY_BYTES || '65536',
+  10
+)
 
 function redisKey(userId: string, key: string): string {
   return `idem:${userId}:${key}`
