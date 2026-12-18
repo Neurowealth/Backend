@@ -88,7 +88,7 @@ export interface FiatLimitEvaluationResult {
   retryAfter?: number
   baseAmount?: number
   baseCurrency?: string
-  rateSource?: 'FX_FEED'
+  rateSource?: 'FX_FEED' | 'STATIC_FALLBACK'
   limitWarning?: FiatLimitWarning
 }
 
@@ -221,9 +221,13 @@ export const DEFAULT_FIAT_LIMIT_POLICIES: Record<
 }
 
 /**
- * Reference FX feed table (units of currency per 1 USD), aligned with
- * `src/utils/fxConvert.ts`. Used when converting cross-currency fiat orders
- * into the policy base currency (`rateSource: 'FX_FEED'`).
+ * Static reference table (units of currency per 1 USD), aligned with
+ * `src/utils/fxConvert.ts`'s own static table (which is explicitly
+ * documented there as display-only, never canonical). There is no live FX
+ * feed integration anywhere in this codebase yet (#890) — this table must
+ * never be used for production cross-currency limit/KYC enforcement, and
+ * never reported as `rateSource: 'FX_FEED'` when it is used, since it is
+ * not one. See `convertFiatToBaseCurrency`'s `allowStaticFallback` param.
  */
 const FX_UNITS_PER_USD: Record<string, number> = {
   USD: 1,
@@ -299,11 +303,20 @@ function overrideLimit(value: unknown, fallback: number): number {
 }
 
 /**
- * Convert an amount from `fromCurrency` into `baseCurrency` via the FX feed.
+ * Convert an amount from `fromCurrency` into `baseCurrency` via a verified
+ * FX quote.
  *
- * Returns `null` when the FX feed is unavailable or either currency is
- * unsupported — callers MUST fail closed (`fx_unavailable`) rather than
- * assuming a 1.0 rate.
+ * Returns `null` when no FX quote was supplied, the feed is explicitly
+ * reported unavailable, or either currency is unsupported — callers MUST
+ * fail closed (`fx_unavailable`) rather than assuming a 1.0 rate.
+ *
+ * There is no live FX feed integration in this codebase yet (#890): the
+ * caller (the order route, a scheduled job, ...) is responsible for
+ * obtaining a real quote and passing it as `fxRate`. The static
+ * `FX_UNITS_PER_USD` table is NOT used unless the caller explicitly opts
+ * in via `allowStaticFallback` (intended for local/dev fixtures only), and
+ * even then it is reported as `rateSource: 'STATIC_FALLBACK'`, never
+ * `'FX_FEED'`, so nothing downstream can mistake it for a live rate.
  */
 export function convertFiatToBaseCurrency(params: {
   amount: number
@@ -311,7 +324,13 @@ export function convertFiatToBaseCurrency(params: {
   baseCurrency: string
   fxRate?: number | null
   fxFeedAvailable?: boolean
-}): { baseAmount: number; rate: number; rateSource: 'FX_FEED' } | null {
+  /** Dev/test-only escape hatch. Never set true in production enforcement. */
+  allowStaticFallback?: boolean
+}): {
+  baseAmount: number
+  rate: number
+  rateSource: 'FX_FEED' | 'STATIC_FALLBACK'
+} | null {
   const from = params.fromCurrency.trim().toUpperCase()
   const base = params.baseCurrency.trim().toUpperCase()
 
@@ -339,6 +358,12 @@ export function convertFiatToBaseCurrency(params: {
     }
   }
 
+  // No verified quote was supplied. Fail closed unless the caller
+  // explicitly opted into the static fallback (dev/test only).
+  if (!params.allowStaticFallback) {
+    return null
+  }
+
   const fromPerUsd = FX_UNITS_PER_USD[from]
   const basePerUsd = FX_UNITS_PER_USD[base]
   if (fromPerUsd == null || basePerUsd == null || fromPerUsd <= 0) {
@@ -349,7 +374,7 @@ export function convertFiatToBaseCurrency(params: {
   return {
     baseAmount: params.amount * rate,
     rate,
-    rateSource: 'FX_FEED',
+    rateSource: 'STATIC_FALLBACK',
   }
 }
 
