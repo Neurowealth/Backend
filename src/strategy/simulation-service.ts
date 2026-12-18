@@ -79,7 +79,7 @@ interface OwnerContext {
 /**
  * Load the caller's own config and current follow. Reads only the caller's rows.
  */
-async function loadOwnerContext(userId: string): Promise<OwnerContext> {
+export async function loadOwnerContext(userId: string): Promise<OwnerContext> {
   const user = await db.user.findUnique({
     where: { id: userId },
     select: { rebalanceStrategy: true, strategyConfig: true },
@@ -98,7 +98,7 @@ async function loadOwnerContext(userId: string): Promise<OwnerContext> {
     select: { publishedStrategy: { select: { strategyConfig: true } } },
   })
   const currentFollowApplied = follow
-    ? parseStrategyConfig((follow as any).publishedStrategy?.strategyConfig)
+    ? parseStrategyConfig(follow.publishedStrategy?.strategyConfig)
     : null
 
   return { own, currentFollowApplied }
