@@ -178,7 +178,7 @@ export async function declareCoverageEvent(input: DeclareEventInput) {
       totalPlatformExposure: new Prisma.Decimal(input.totalPlatformExposure),
       declaredBy: input.declaredBy,
       status: 'PENDING_REVIEW',
-      coverageTerms: terms as any,
+      coverageTerms: terms as unknown as Prisma.InputJsonValue,
       description: input.description,
     },
   })
@@ -460,11 +460,7 @@ export async function getMyCoverage(userId: string) {
   const exposure = []
 
   for (const pos of positions) {
-    const openedTime = pos.openedAt
-      ? pos.openedAt.getTime()
-      : (pos as any).createdAt
-        ? new Date((pos as any).createdAt).getTime()
-        : Date.now()
+    const openedTime = pos.openedAt.getTime()
     const holdDuration = Date.now() - openedTime
     const eligible = holdDuration >= terms.minHoldDurationMs
 
