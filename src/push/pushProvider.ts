@@ -49,7 +49,10 @@ export class MockPushProvider implements PushProvider {
     if (this.sentMessages.length > 1000) this.sentMessages.shift()
     // Timestamp plus a short random suffix keeps IDs unique within a run
     const messageId = `push_mock_${Date.now()}_${randomUUID()}`
-    logger.info('[MockPushProvider] Recorded push', { messageId })
+    logger.info(
+      `[MockPushProvider] Sent push to ${message.deviceToken}: ${message.title}`,
+      { messageId }
+    )
     return { messageId, provider: this.name, success: true }
   }
 }

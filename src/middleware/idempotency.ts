@@ -33,6 +33,35 @@ const IDEM_MAX_BODY_BYTES = parseInt(
   10
 )
 
+export function toPersistedJsonValue(
+  value: unknown,
+  maxBytes: number = IDEM_MAX_BODY_BYTES
+): Prisma.InputJsonValue | Prisma.NullableJsonNullValueInput | undefined {
+  try {
+    const serialized = JSON.stringify(value)
+    if (serialized === undefined) return undefined
+    if (Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+      return {
+        message: 'already_processed',
+        fetchCurrentState: true,
+      } as Prisma.InputJsonValue
+    }
+    return JSON.parse(serialized) as Prisma.InputJsonValue
+  } catch (err) {
+    logger.warn(
+      '[Idempotency] Non-serializable response body; storing marker',
+      {
+        err: err instanceof Error ? err.message : String(err),
+      }
+    )
+    return {
+      message: 'already_processed',
+      fetchCurrentState: true,
+      serializationError: true,
+    } as Prisma.InputJsonValue
+  }
+}
+
 function redisKey(userId: string, key: string): string {
   return `idem:${userId}:${key}`
 }
@@ -93,6 +122,7 @@ async function persistDbRecord(
 ): Promise<void> {
   try {
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000)
+    const responseBody = toPersistedJsonValue(record.responseBody)
     await prisma.idempotencyRecord.upsert({
       where: { userId_idempotencyKey: { userId, idempotencyKey: key } },
       create: {
@@ -101,7 +131,7 @@ async function persistDbRecord(
         fingerprint: record.fingerprint,
         status: record.status,
         statusCode: record.statusCode ?? null,
-        responseBody: (record.responseBody as any) ?? null,
+        responseBody,
         completedAt: record.completedAt ? new Date(record.completedAt) : null,
         expiresAt,
       },
@@ -109,7 +139,7 @@ async function persistDbRecord(
         fingerprint: record.fingerprint,
         status: record.status,
         statusCode: record.statusCode ?? null,
-        responseBody: (record.responseBody as any) ?? null,
+        responseBody,
         completedAt: record.completedAt ? new Date(record.completedAt) : null,
         expiresAt,
       },

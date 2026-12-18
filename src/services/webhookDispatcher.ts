@@ -22,6 +22,10 @@ const WORKER_POOL_SIZE = parseInt(
   process.env.WEBHOOK_WORKER_POOL_SIZE || '5',
   10
 )
+const WORKER_POOL_SIZE = parseInt(
+  process.env.WEBHOOK_WORKER_POOL_SIZE || '5',
+  10
+)
 
 interface SubscriptionRow {
   id: string
