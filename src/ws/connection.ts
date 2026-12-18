@@ -173,11 +173,14 @@ export class StreamConnection {
     if (this.closed) return
     try {
       this.ws.close(code, reason)
-    } catch {
+    } catch (err) {
+      logger.debug('WebSocket close() failed; falling back to terminate()', { err, code, reason })
       try {
         this.ws.terminate()
-      } catch {
-        /* socket already gone */
+      } catch (terminateErr) {
+        logger.debug('WebSocket terminate() also failed; socket already gone', {
+          err: terminateErr,
+        })
       }
     }
   }

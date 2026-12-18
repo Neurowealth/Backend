@@ -27,6 +27,7 @@ import {
 import { diag, DiagConsoleLogger, DiagLogLevel, Span } from '@opentelemetry/api'
 import { PrismaInstrumentation } from '@prisma/instrumentation'
 import type { IncomingMessage } from 'http'
+import { logger } from '../utils/logger'
 
 // ---------------------------------------------------------------------------
 // Guard: no-op when OTEL is explicitly disabled or endpoint is not configured
@@ -51,7 +52,9 @@ export function redactSensitiveQuery(url: string): string {
       let key = rawKey
       try {
         key = decodeURIComponent(rawKey.replace(/\+/g, ' '))
-      } catch {}
+      } catch (err) {
+        logger.debug('Failed to decode query key during redaction', { err })
+      }
       return SENSITIVE_QUERY_KEYS.has(key.toLowerCase())
         ? `${rawKey}=[REDACTED]`
         : part
@@ -169,20 +172,19 @@ const sdk = new NodeSDK({
 if (spanProcessor) {
   try {
     sdk.start()
-    // eslint-disable-next-line no-console -- telemetry bootstraps before the winston logger can be instrumented
-    console.info(
+    logger.info(
       `[OTel] Tracing initialised → service=${serviceName}@${serviceVersion}`
     )
   } catch (err) {
-    console.error('[OTel] Failed to start OpenTelemetry SDK:', err)
     // Non-fatal — tracing failure must never crash the server
+    logger.error('[OTel] Failed to start OpenTelemetry SDK', { err })
   }
 
   // Flush remaining spans before the process exits
   process.on('SIGTERM', () => {
     sdk
       .shutdown()
-      .catch((err) => console.error('[OTel] SDK shutdown error:', err))
+      .catch((err) => logger.error('[OTel] SDK shutdown error', { err }))
   })
 }
 

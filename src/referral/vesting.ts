@@ -291,7 +291,9 @@ export async function evaluateReferredBalanceCheckpoint(params: {
           .plus(new Decimal(p.yieldEarned ?? 0))
       }
     }
-  } catch {}
+  } catch (err) {
+    logger.debug('Failed to load live positions for vesting balance check', { err })
+  }
 
   if (liveBalance.greaterThanOrEqualTo(threshold)) {
     return {

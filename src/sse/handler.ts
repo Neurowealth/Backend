@@ -96,8 +96,8 @@ export async function handleSseConnection(
     if (unsubscribe) {
       try {
         unsubscribe()
-      } catch {
-        // ignore
+      } catch (err) {
+        logger.debug('SSE unsubscribe failed during cleanup', { err })
       }
       unsubscribe = null
     }
@@ -111,8 +111,11 @@ export async function handleSseConnection(
         res.write(
           `event: session_revoked\ndata: ${JSON.stringify({ reason })}\n\n`
         )
-      } catch {
-        // socket may already be gone
+      } catch (err) {
+        logger.debug('SSE write of session_revoked failed; socket may already be gone', {
+          err,
+          reason,
+        })
       }
     }
     cleanup()

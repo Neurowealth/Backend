@@ -16,6 +16,7 @@
 import * as Sentry from '@sentry/node'
 import { nodeProfilingIntegration } from '@sentry/profiling-node'
 import { config } from '../config/env'
+import { logger } from '../utils/logger'
 
 const SENSITIVE_FIELD =
   /pass|secret|token|key|mnemonic|seed|code|signature|authorization|cookie/i
@@ -41,7 +42,9 @@ function scrubQueryString(query: string): string {
       let key = rawKey
       try {
         key = decodeURIComponent(rawKey.replace(/\+/g, ' '))
-      } catch {}
+      } catch (err) {
+        logger.debug('Failed to decode query key during redaction', { err })
+      }
       if (!SENSITIVE_FIELD.test(key)) return part
       return `${prefix}${rawKey}=[Filtered]`
     })

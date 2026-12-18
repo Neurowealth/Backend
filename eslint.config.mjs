@@ -25,6 +25,10 @@ export default [
       '@typescript-eslint/no-unsafe-function-type': 'off',
       '@typescript-eslint/no-wrapper-object-types': 'off',
       'no-console': ['error', { allow: ['warn', 'error'] }],
+      // #985: a silent catch {} hides operational failures. Log at
+      // debug/warn with context, or leave a comment on the line directly
+      // above the catch explaining why it's intentionally a no-op.
+      'no-empty': ['error', { allowEmptyCatch: false }],
       // #347: Flag wei-based amount math (parseInt/1e18) which assumes ERC-20 weights
       // but does not match Decimal(36,18) token amounts. Use amountToHumanUnits instead.
       'no-restricted-syntax': [

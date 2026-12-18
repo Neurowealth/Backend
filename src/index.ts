@@ -551,7 +551,9 @@ async function gracefulShutdown(signal: string): Promise<void> {
   try {
     stopFeeOracle()
     logger.info('[Shutdown] Fee oracle stopped')
-  } catch {}
+  } catch (err) {
+    logger.debug('[Shutdown] Fee oracle stop failed', { err })
+  }
 
   if (!httpServer) {
     logger.warn('[Shutdown] No HTTP server to close')

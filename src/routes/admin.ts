@@ -2817,7 +2817,9 @@ router.get(
               : 0
             availableXlm = bal - liab
           }
-        } catch {}
+        } catch (err) {
+          logger.debug('Failed to fetch sponsor account for reserve dashboard', { err })
+        }
         perSponsor.push({
           sponsorAccount,
           activeCount: info.count,

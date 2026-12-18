@@ -85,8 +85,10 @@ export function decodeDecoratedSignature(
             signature: sigBuf,
           })
         }
-      } catch {
-        // Fall through to other formats
+      } catch (err) {
+        logger.debug('Decorated-signature parse failed; falling through to other formats', {
+          err,
+        })
       }
     }
 
