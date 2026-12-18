@@ -309,7 +309,8 @@ export async function processUserWebhookDeliveries(
       clearTimeout(timer)
 
       if (res.status >= 300 && res.status < 400) {
-        const errorMsg = 'SSRF: redirect from webhook destination is not allowed'
+        const errorMsg =
+          'SSRF: redirect from webhook destination is not allowed'
         const isTerminal = await handleDeliveryFailure(
           delivery,
           endpoint,

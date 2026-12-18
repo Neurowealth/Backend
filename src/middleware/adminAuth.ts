@@ -366,7 +366,8 @@ export const ADMIN_SCOPE_CATALOG: Record<AdminScope, ScopeDefinition> = {
   'protection-fund:write': {
     scope: 'protection-fund:write',
     enforcement: 'enforced',
-    description: 'Declare, review and pay out protocol-risk protection fund events.',
+    description:
+      'Declare, review and pay out protocol-risk protection fund events.',
     risk: 'money',
     grants: 'Protection fund event declaration, review and payout operations.',
   },

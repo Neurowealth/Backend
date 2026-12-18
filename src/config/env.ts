@@ -1,6 +1,7 @@
 import dotenv from 'dotenv'
 import { logger } from '../utils/logger'
 import { parseNumericEnv } from './numeric-env'
+import { parseAgentThresholdConfig } from './agent-thresholds'
 dotenv.config()
 
 /**
@@ -420,6 +421,7 @@ export const config = {
     anthropicApiKey: requireEnv('ANTHROPIC_API_KEY'),
     brianApiKey: process.env.BRIAN_API_KEY || '',
   },
+  agent: parseAgentThresholdConfig(),
   database: {
     url: requireEnv('DATABASE_URL'),
     /**

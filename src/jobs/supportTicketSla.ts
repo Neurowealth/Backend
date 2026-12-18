@@ -18,7 +18,8 @@ import {
 } from '../services/support-ticket.service'
 
 const INTERVAL_MS = parseInt(
-  process.env.SUPPORT_SLA_CHECK_INTERVAL_MS || '300000'
+  process.env.SUPPORT_SLA_CHECK_INTERVAL_MS || '300000',
+  10
 )
 
 export interface SupportSlaResult {

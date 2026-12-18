@@ -16,6 +16,8 @@ export interface NumericEnvOptions {
   min?: number
   /** Inclusive upper bound. */
   max?: number
+  /** Legacy variable names to use when the primary variable is unset. */
+  aliases?: readonly string[]
 }
 
 function coerceFallback(key: string, fallback: number | string): number {
@@ -45,7 +47,12 @@ export function parseNumericEnv(
   fallback: number | string,
   options: NumericEnvOptions = {}
 ): number {
-  const raw = process.env[key]
+  const raw =
+    [key, ...(options.aliases ?? [])]
+      .map((candidate) => process.env[candidate])
+      .find(
+        (candidate) => candidate !== undefined && candidate.trim() !== ''
+      ) ?? undefined
   const value =
     raw === undefined || raw.trim() === ''
       ? coerceFallback(key, fallback)

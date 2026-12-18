@@ -98,11 +98,11 @@ describe('TOTP Encryption', () => {
       await beginTotpEnrollment(mockUserId, mockAccountLabel)
 
       expect(capturedSecretEncrypted).toBeDefined()
-      
+
       // Should be in format: iv:authTag:ciphertext (3 parts)
       const parts = capturedSecretEncrypted!.split(':')
       expect(parts).toHaveLength(3)
-      
+
       // Each part should be hex-encoded
       parts.forEach((part) => {
         expect(part).toMatch(/^[0-9a-f]+$/)
@@ -118,7 +118,7 @@ describe('TOTP Encryption', () => {
       await beginTotpEnrollment(mockUserId, mockAccountLabel)
 
       const call = (db.totpCredential.upsert as jest.Mock).mock.calls[0][0]
-      
+
       // iv and authTag should be empty strings (embedded in secretEncrypted now)
       expect(call.create.iv).toBe('')
       expect(call.create.authTag).toBe('')
@@ -200,10 +200,10 @@ describe('TOTP Encryption', () => {
       // The function will return false because the code won't match,
       // but that's expected in this test
       const result = await verifyTotpEnrollment(mockUserId, '000000')
-      
+
       // Should return false because code doesn't match (expected)
       expect(result).toBe(false)
-      
+
       // But it should have attempted to decrypt (not thrown)
       expect(db.totpCredential.findUnique).toHaveBeenCalled()
     })
@@ -214,7 +214,7 @@ describe('TOTP Encryption', () => {
       const originalSecret = randomBytes(20).toString('base64')
       const encrypted = encryptSecret(originalSecret)
       const decrypted = decryptSecret(encrypted)
-      
+
       expect(decrypted).toBe(originalSecret)
     })
 
@@ -222,10 +222,10 @@ describe('TOTP Encryption', () => {
       const secret = randomBytes(20).toString('base64')
       const encrypted1 = encryptSecret(secret)
       const encrypted2 = encryptSecret(secret)
-      
+
       // Different IVs should produce different ciphertexts
       expect(encrypted1).not.toBe(encrypted2)
-      
+
       // But both should decrypt to the same value
       expect(decryptSecret(encrypted1)).toBe(secret)
       expect(decryptSecret(encrypted2)).toBe(secret)
@@ -236,36 +236,36 @@ describe('TOTP Encryption', () => {
     it('should throw when decrypting tampered ciphertext', () => {
       const secret = randomBytes(20).toString('base64')
       const encrypted = encryptSecret(secret)
-      
+
       // Tamper with the ciphertext
       const parts = encrypted.split(':')
       const tamperedCiphertext = parts[2].replace(/0/g, '1')
       const tampered = `${parts[0]}:${parts[1]}:${tamperedCiphertext}`
-      
+
       expect(() => decryptSecret(tampered)).toThrow()
     })
 
     it('should throw when decrypting with tampered IV', () => {
       const secret = randomBytes(20).toString('base64')
       const encrypted = encryptSecret(secret)
-      
+
       // Tamper with the IV
       const parts = encrypted.split(':')
       const tamperedIv = parts[0].replace(/0/g, '1')
       const tampered = `${tamperedIv}:${parts[1]}:${parts[2]}`
-      
+
       expect(() => decryptSecret(tampered)).toThrow()
     })
 
     it('should throw when decrypting with tampered auth tag', () => {
       const secret = randomBytes(20).toString('base64')
       const encrypted = encryptSecret(secret)
-      
+
       // Tamper with the auth tag
       const parts = encrypted.split(':')
       const tamperedAuthTag = parts[1].replace(/0/g, '1')
       const tampered = `${parts[0]}:${tamperedAuthTag}:${parts[2]}`
-      
+
       expect(() => decryptSecret(tampered)).toThrow()
     })
   })

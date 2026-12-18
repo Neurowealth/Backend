@@ -7,6 +7,7 @@ import {
   applyStalenessPenalty,
 } from '../jobs/riskMetadataStaleness'
 import { logger } from '../utils/logger'
+import { parseAgentThresholdConfig } from '../config/agent-thresholds'
 import { getCorrelationId } from '../utils/correlation'
 import {
   hasWashSaleRisk,
@@ -61,7 +62,9 @@ function decimalTokenValueToStroops(value: string): bigint {
   const [whole, fraction = ''] = normalized.split('.')
   const decimalPlaces = String(STROOPS_PER_TOKEN).length - 1
   if (fraction.length > decimalPlaces) {
-    throw new Error(`Position value has more than ${decimalPlaces} decimal places: ${value}`)
+    throw new Error(
+      `Position value has more than ${decimalPlaces} decimal places: ${value}`
+    )
   }
   return (
     BigInt(whole) * BigInt(STROOPS_PER_TOKEN) +
@@ -1340,10 +1343,5 @@ export async function logAgentAction(
  * Get rebalance threshold configuration
  */
 export function getThresholds(): RebalanceThresholds {
-  return {
-    minimumImprovement: parseFloat(
-      process.env.REBALANCE_THRESHOLD_PERCENT || '0.5'
-    ),
-    maxGasPercent: parseFloat(process.env.MAX_GAS_PERCENT || '0.1'),
-  }
+  return parseAgentThresholdConfig()
 }

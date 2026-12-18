@@ -8,6 +8,7 @@ import {
 import { getRedisClient } from '../config/redis'
 import { logger } from '../utils/logger'
 import { randomInt, randomUUID } from '../utils/rng'
+import { emitSecurityAuditEvent } from '../utils/security-audit'
 import {
   RedisLockAcquisitionError,
   evalSharedScript,
@@ -358,6 +359,10 @@ export async function generateOtp(phone: string): Promise<string> {
   const normalized = normalizePhone(phone)
   const user = await loadWhatsAppUser(normalized)
   if (!user) {
+    emitSecurityAuditEvent('whatsapp', 'otp_generate', 'failure', {
+      phone: normalized,
+      reason: 'user_not_found',
+    })
     throw new Error('User not found')
   }
 
@@ -384,6 +389,9 @@ export async function generateOtp(phone: string): Promise<string> {
     }
   }
 
+  emitSecurityAuditEvent('whatsapp', 'otp_generate', 'success', {
+    phone: normalized,
+  })
   return code
 }
 
@@ -401,6 +409,10 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
   // Enforce per-phone lockout/backoff window before checking any code
   const backoff = await loadOtpBackoff(normalized)
   if (backoff && now < backoff.lockedUntil) {
+    emitSecurityAuditEvent('whatsapp', 'otp_verify', 'lockout', {
+      phone: normalized,
+      reason: 'backoff_active',
+    })
     return false
   }
 
@@ -427,6 +439,9 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
         delete user.otp
         await clearOtpBackoff(normalized)
         await persistWhatsAppUser(user)
+        emitSecurityAuditEvent('whatsapp', 'otp_verify', 'success', {
+          phone: normalized,
+        })
         return true
       }
 
@@ -437,6 +452,10 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
           userStore.set(normalized, local)
         }
         await recordOtpLockout(normalized, now)
+        emitSecurityAuditEvent('whatsapp', 'otp_verify', 'lockout', {
+          phone: normalized,
+          reason: 'attempt_limit',
+        })
         return false
       }
 
@@ -447,6 +466,10 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
           userStore.set(normalized, local)
         }
       }
+      emitSecurityAuditEvent('whatsapp', 'otp_verify', 'failure', {
+        phone: normalized,
+        reason: result === -1 ? 'expired' : 'invalid',
+      })
       return false
     } catch (error) {
       logger.warn('[WhatsApp] Failed to verify OTP in shared state', {
@@ -459,6 +482,10 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
   const user = userStore.get(normalized)
   // Fail if the user is unknown or never requested an OTP
   if (!user || !user.otp) {
+    emitSecurityAuditEvent('whatsapp', 'otp_verify', 'failure', {
+      phone: normalized,
+      reason: 'otp_not_found',
+    })
     return false
   }
 
@@ -466,6 +493,10 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
   if (now > user.otp.expiresAt) {
     delete user.otp
     userStore.set(user.phone, user)
+    emitSecurityAuditEvent('whatsapp', 'otp_verify', 'failure', {
+      phone: normalized,
+      reason: 'expired',
+    })
     return false
   }
 
@@ -476,8 +507,16 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
       delete user.otp
       userStore.set(user.phone, user)
       await recordOtpLockout(normalized, now)
+      emitSecurityAuditEvent('whatsapp', 'otp_verify', 'lockout', {
+        phone: normalized,
+        reason: 'attempt_limit',
+      })
     } else {
       userStore.set(user.phone, user)
+      emitSecurityAuditEvent('whatsapp', 'otp_verify', 'failure', {
+        phone: normalized,
+        reason: 'invalid',
+      })
     }
     return false
   }
@@ -490,6 +529,9 @@ export async function verifyOtp(phone: string, code: string): Promise<boolean> {
   if (redis) {
     void persistWhatsAppUser(user)
   }
+  emitSecurityAuditEvent('whatsapp', 'otp_verify', 'success', {
+    phone: normalized,
+  })
   return true
 }
 

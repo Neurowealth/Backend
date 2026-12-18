@@ -5,7 +5,9 @@ jest.mock('../../../src/utils/logger', () => ({
   logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
 }))
 jest.mock('../../../src/stellar/wallet', () => ({
-  createCustodialWallet: jest.fn(async (id: string) => ({ publicKey: `G-${id}` })),
+  createCustodialWallet: jest.fn(async (id: string) => ({
+    publicKey: `G-${id}`,
+  })),
   getWalletByUserId: jest.fn(),
 }))
 jest.mock('../../../src/db', () => ({

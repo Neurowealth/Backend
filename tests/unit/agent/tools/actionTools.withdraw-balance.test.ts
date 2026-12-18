@@ -23,8 +23,12 @@ jest.mock('../../../../src/agent/router', () => ({
   compareProtocols: jest.fn(),
   logAgentAction: jest.fn(),
 }))
-jest.mock('../../../../src/agent/breakerService', () => ({ getBreakerStatusForUser: jest.fn() }))
-jest.mock('../../../../src/agent/volatilityCircuitBreaker', () => ({ isPortfolioRebalanceAllowed: jest.fn() }))
+jest.mock('../../../../src/agent/breakerService', () => ({
+  getBreakerStatusForUser: jest.fn(),
+}))
+jest.mock('../../../../src/agent/volatilityCircuitBreaker', () => ({
+  isPortfolioRebalanceAllowed: jest.fn(),
+}))
 jest.mock('../../../../src/strategy/service', () => ({
   loadActiveFollowsForUsers: jest.fn(),
   followStrategy: jest.fn(),
@@ -43,27 +47,38 @@ const ctx = { userId: 'u1', actingAsUserId: null, dryRun: true } as any
 const withdraw = () => withdrawTool
 
 function positionsFor(all: any[]) {
-  ;(db.position.findMany as jest.Mock).mockImplementation(async ({ where }: any) =>
-    all.filter(
-      (p) =>
-        p.status === where.status &&
-        p.assetSymbol === where.assetSymbol &&
-        (!where.protocolName || p.protocolName === where.protocolName)
-    )
+  ;(db.position.findMany as jest.Mock).mockImplementation(
+    async ({ where }: any) =>
+      all.filter(
+        (p) =>
+          p.status === where.status &&
+          p.assetSymbol === where.assetSymbol &&
+          (!where.protocolName || p.protocolName === where.protocolName)
+      )
   )
 }
 
 describe('#767 withdraw balance check', () => {
   beforeEach(() => {
     jest.clearAllMocks()
-    ;(db.user.findUnique as jest.Mock).mockResolvedValue({ walletAddress: 'G123' })
+    ;(db.user.findUnique as jest.Mock).mockResolvedValue({
+      walletAddress: 'G123',
+    })
   })
 
   it('rejects withdraw 500 USDC when the user only holds XLM', async () => {
     positionsFor([
-      { status: 'ACTIVE', assetSymbol: 'XLM', protocolName: 'Blend', currentValue: '1000' },
+      {
+        status: 'ACTIVE',
+        assetSymbol: 'XLM',
+        protocolName: 'Blend',
+        currentValue: '1000',
+      },
     ])
-    const res: any = await withdraw().execute({ amount: 500, assetSymbol: 'USDC' } as any, ctx)
+    const res: any = await withdraw().execute(
+      { amount: 500, assetSymbol: 'USDC' } as any,
+      ctx
+    )
     expect(res.ok).toBe(false)
     expect(res.error).toMatch(/Insufficient funds/)
     expect(executeWithdraw).not.toHaveBeenCalled()
@@ -71,8 +86,18 @@ describe('#767 withdraw balance check', () => {
 
   it('filters by protocol when one is given', async () => {
     positionsFor([
-      { status: 'ACTIVE', assetSymbol: 'USDC', protocolName: 'Blend', currentValue: '100' },
-      { status: 'ACTIVE', assetSymbol: 'USDC', protocolName: 'Other', currentValue: '900' },
+      {
+        status: 'ACTIVE',
+        assetSymbol: 'USDC',
+        protocolName: 'Blend',
+        currentValue: '100',
+      },
+      {
+        status: 'ACTIVE',
+        assetSymbol: 'USDC',
+        protocolName: 'Other',
+        currentValue: '900',
+      },
     ])
     const res: any = await withdraw().execute(
       { amount: 500, assetSymbol: 'USDC', protocolName: 'Blend' } as any,
@@ -83,21 +108,52 @@ describe('#767 withdraw balance check', () => {
 
   it('previews availableBalance for the requested asset only', async () => {
     positionsFor([
-      { status: 'ACTIVE', assetSymbol: 'USDC', protocolName: 'Blend', currentValue: '300.1' },
-      { status: 'ACTIVE', assetSymbol: 'USDC', protocolName: 'Other', currentValue: '200.2' },
-      { status: 'ACTIVE', assetSymbol: 'XLM', protocolName: 'Blend', currentValue: '1000' },
+      {
+        status: 'ACTIVE',
+        assetSymbol: 'USDC',
+        protocolName: 'Blend',
+        currentValue: '300.1',
+      },
+      {
+        status: 'ACTIVE',
+        assetSymbol: 'USDC',
+        protocolName: 'Other',
+        currentValue: '200.2',
+      },
+      {
+        status: 'ACTIVE',
+        assetSymbol: 'XLM',
+        protocolName: 'Blend',
+        currentValue: '1000',
+      },
     ])
-    const res: any = await withdraw().execute({ amount: 500, assetSymbol: 'USDC' } as any, ctx)
+    const res: any = await withdraw().execute(
+      { amount: 500, assetSymbol: 'USDC' } as any,
+      ctx
+    )
     expect(res.ok).toBe(true)
     expect(res.data.availableBalance).toBeCloseTo(500.3, 7)
   })
 
   it('sums exactly without float drift (0.1 + 0.2)', async () => {
     positionsFor([
-      { status: 'ACTIVE', assetSymbol: 'USDC', protocolName: 'A', currentValue: '0.1' },
-      { status: 'ACTIVE', assetSymbol: 'USDC', protocolName: 'B', currentValue: '0.2' },
+      {
+        status: 'ACTIVE',
+        assetSymbol: 'USDC',
+        protocolName: 'A',
+        currentValue: '0.1',
+      },
+      {
+        status: 'ACTIVE',
+        assetSymbol: 'USDC',
+        protocolName: 'B',
+        currentValue: '0.2',
+      },
     ])
-    const res: any = await withdraw().execute({ amount: 0.3, assetSymbol: 'USDC' } as any, ctx)
+    const res: any = await withdraw().execute(
+      { amount: 0.3, assetSymbol: 'USDC' } as any,
+      ctx
+    )
     expect(res.ok).toBe(true)
   })
 })

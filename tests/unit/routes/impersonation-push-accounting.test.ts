@@ -138,12 +138,10 @@ describe('Impersonation, Push Devices and Accounting Export Routes (#762)', () =
 
   describe('POST and DELETE /api/v1/admin/impersonation', () => {
     it('starts impersonation and returns token and sessionId', async () => {
-      const res = await request(app)
-        .post('/api/v1/admin/impersonation')
-        .send({
-          targetUserId: testUserId,
-          reason: 'Investigating balance query',
-        })
+      const res = await request(app).post('/api/v1/admin/impersonation').send({
+        targetUserId: testUserId,
+        reason: 'Investigating balance query',
+      })
 
       expect(res.status).toBe(200)
       expect(res.body.success).toBe(true)

@@ -138,9 +138,7 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
     }
 
     // IPv4-mapped IPv6 in dotted decimal: ::ffff:127.0.0.1 or ::ffff:0:127.0.0.1
-    const ipv4MappedMatch = lower.match(
-      /^::ffff:(?:0:)?(\d+\.\d+\.\d+\.\d+)$/i
-    )
+    const ipv4MappedMatch = lower.match(/^::ffff:(?:0:)?(\d+\.\d+\.\d+\.\d+)$/i)
     if (ipv4MappedMatch) {
       return isPrivateOrReservedIp(ipv4MappedMatch[1]!)
     }

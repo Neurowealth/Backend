@@ -42,24 +42,34 @@ async function assertManageStrategyOnChild(
 }
 
 // ── GET / — policies the caller owns (own-account + any child-scoped) ──────
-router.get('/', requireAuth, requireSessionAuth, async (req: Request, res: Response) => {
-  const policies = await db.approvalPolicy.findMany({
-    where: { principalUserId: req.auth!.userId },
-    orderBy: { createdAt: 'desc' },
-  })
-  res.json({ policies })
-})
+router.get(
+  '/',
+  requireAuth,
+  requireSessionAuth,
+  async (req: Request, res: Response) => {
+    const policies = await db.approvalPolicy.findMany({
+      where: { principalUserId: req.auth!.userId },
+      orderBy: { createdAt: 'desc' },
+    })
+    res.json({ policies })
+  }
+)
 
 // ── GET /:id ─────────────────────────────────────────────────────────────
-router.get('/:id', requireAuth, requireSessionAuth, async (req: Request, res: Response) => {
-  const policy = await db.approvalPolicy.findUnique({
-    where: { id: req.params.id },
-  })
-  if (!policy || policy.principalUserId !== req.auth!.userId) {
-    return sendNotFound(res, 'Approval policy')
+router.get(
+  '/:id',
+  requireAuth,
+  requireSessionAuth,
+  async (req: Request, res: Response) => {
+    const policy = await db.approvalPolicy.findUnique({
+      where: { id: req.params.id },
+    })
+    if (!policy || policy.principalUserId !== req.auth!.userId) {
+      return sendNotFound(res, 'Approval policy')
+    }
+    res.json({ policy })
   }
-  res.json({ policy })
-})
+)
 
 // ── POST / — create a policy ────────────────────────────────────────────────
 router.post(

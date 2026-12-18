@@ -2,7 +2,7 @@ FROM node:22-alpine AS builder
 
 WORKDIR /app
 
-COPY package*.json ./
+COPY package*.json .npmrc ./
 RUN npm ci
 
 COPY prisma ./prisma
@@ -22,7 +22,7 @@ RUN addgroup -S app && adduser -S app -G app
 
 WORKDIR /app
 
-COPY --from=builder /app/package*.json ./
+COPY --from=builder /app/package*.json /app/.npmrc ./
 RUN npm ci --omit=dev
 
 COPY --from=builder /app/dist ./dist

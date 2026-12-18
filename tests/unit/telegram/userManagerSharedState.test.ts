@@ -9,6 +9,8 @@ import {
   linkTelegramChat,
 } from '../../../src/telegram/userManager'
 import { createCustodialWallet } from '../../../src/stellar/wallet'
+import { logger } from '../../../src/utils/logger'
+import { runWithCorrelationIdAsync } from '../../../src/utils/correlation'
 
 const mockGetRedisClient = jest.fn()
 jest.mock('../../../src/config/redis', () => ({
@@ -114,6 +116,54 @@ describe('Telegram user manager shared-state behavior (#1016)', () => {
       results.filter((result) => result.status === 'rejected')
     ).toHaveLength(1)
     expect(await consumeLinkCode(code)).toBeNull()
+  })
+
+  it('emits secret-free structured link audit hooks with correlation IDs', async () => {
+    const code = await runWithCorrelationIdAsync('telegram-request-1', () =>
+      createLinkCode('audit-chat')
+    )
+
+    expect(logger.info).toHaveBeenCalledWith(
+      '[Security Audit]',
+      expect.objectContaining({
+        event: 'security.telegram.link_code_generate',
+        outcome: 'success',
+        correlationId: 'telegram-request-1',
+        chatId: 'audit-chat',
+      })
+    )
+
+    await runWithCorrelationIdAsync('telegram-request-2', () =>
+      linkTelegramChat('brute-chat', 'TLG-INVALID0')
+    ).catch(() => undefined)
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[Security Audit]',
+      expect.objectContaining({
+        event: 'security.telegram.link_verify',
+        outcome: 'failure',
+        correlationId: 'telegram-request-2',
+      })
+    )
+
+    for (let i = 1; i < TELEGRAM_LINK_MAX_ATTEMPTS; i++) {
+      await linkTelegramChat('brute-chat', 'TLG-INVALID0').catch(
+        () => undefined
+      )
+    }
+    await linkTelegramChat('brute-chat', 'TLG-INVALID0').catch(() => undefined)
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[Security Audit]',
+      expect.objectContaining({
+        event: 'security.telegram.link_verify',
+        outcome: 'lockout',
+      })
+    )
+
+    const auditPayloads = [
+      ...(logger.info as jest.Mock).mock.calls,
+      ...(logger.warn as jest.Mock).mock.calls,
+    ].map((call) => call[1])
+    expect(JSON.stringify(auditPayloads)).not.toContain(code)
   })
 
   it('expires link codes after their TTL and sweeps them from memory', async () => {

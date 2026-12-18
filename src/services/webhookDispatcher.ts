@@ -15,7 +15,12 @@ import {
 const MAX_ATTEMPTS = parseInt(process.env.WEBHOOK_MAX_ATTEMPTS || '6', 10)
 const BASE_DELAY_MS = parseInt(process.env.WEBHOOK_BASE_DELAY_MS || '1000', 10)
 const DELIVERY_TIMEOUT_MS = parseInt(
-  process.env.WEBHOOK_DELIVERY_TIMEOUT_MS || '10000'
+  process.env.WEBHOOK_DELIVERY_TIMEOUT_MS || '10000',
+  10
+)
+const WORKER_POOL_SIZE = parseInt(
+  process.env.WEBHOOK_WORKER_POOL_SIZE || '5',
+  10
 )
 const WORKER_POOL_SIZE = parseInt(
   process.env.WEBHOOK_WORKER_POOL_SIZE || '5',

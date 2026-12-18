@@ -9,7 +9,9 @@ import db from '../../../src/db'
 
 jest.mock('node:dns', () => ({
   promises: {
-    lookup: jest.fn().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]),
+    lookup: jest
+      .fn()
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }]),
   },
 }))
 
@@ -176,7 +178,9 @@ describe('userWebhookDispatcher', () => {
 
       mockDb.userWebhookDelivery.findMany.mockResolvedValue([pendingDelivery])
       mockDb.userWebhookDelivery.updateMany.mockResolvedValue({ count: 1 })
-      ;(global.fetch as jest.Mock).mockRejectedValue(new Error('Connection timed out'))
+      ;(global.fetch as jest.Mock).mockRejectedValue(
+        new Error('Connection timed out')
+      )
 
       const result = await processUserWebhookDeliveries(50)
 

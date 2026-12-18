@@ -8,6 +8,8 @@ export interface HttpClientConfig {
   maxDelayMs: number
   circuitBreakerThreshold: number
   circuitBreakerResetMs: number
+  /** Random float in [0, 1); injectable for deterministic retry tests. */
+  random: () => number
 }
 
 export type CircuitState = 'closed' | 'open' | 'half-open'
@@ -19,6 +21,7 @@ export const DEFAULT_HTTP_CLIENT_CONFIG: HttpClientConfig = {
   maxDelayMs: 10_000,
   circuitBreakerThreshold: 5,
   circuitBreakerResetMs: 30_000,
+  random: randomFloat,
 }
 
 export class CircuitBreakerError extends Error {
@@ -183,7 +186,9 @@ export class HttpClientAdapter {
       this.config.baseDelayMs * Math.pow(2, attempt),
       this.config.maxDelayMs
     )
-    const jitter = delayMs * (0.5 + randomFloat() * 0.5)
+    // Uniform jitter in [50%, 100%] of the exponential delay prevents
+    // synchronized retries while preserving the configured delay ceiling.
+    const jitter = delayMs * (0.5 + this.config.random() * 0.5)
     return new Promise((resolve) => setTimeout(resolve, jitter))
   }
 }

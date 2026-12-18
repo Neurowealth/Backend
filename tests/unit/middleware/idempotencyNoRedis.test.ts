@@ -87,9 +87,8 @@ jest.mock('../../../src/middleware/authenticate', () => ({
 }))
 
 jest.mock('../../../src/middleware/apiKeyAuth', () => ({
-  requireScope:
-    () => (_req: Request, _res: Response, next: NextFunction) =>
-      next(),
+  requireScope: () => (_req: Request, _res: Response, next: NextFunction) =>
+    next(),
 }))
 
 jest.mock('../../../src/middleware/rateLimiter', () => ({
