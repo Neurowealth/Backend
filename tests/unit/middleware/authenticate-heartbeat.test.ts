@@ -28,7 +28,7 @@ jest.mock('../../../src/db', () => ({
 
 jest.mock('../../../src/config', () => ({
   JwtAdapter: {
-    verify: jest.fn(),
+    validateToken: jest.fn(),
   },
 }))
 
@@ -89,7 +89,7 @@ describe('requireAuth - Session Heartbeat Persistence', () => {
       get: jest.fn((header) => {
         if (header === 'user-agent') return 'Mozilla/5.0'
         return undefined
-      }),
+      }) as unknown as Request['get'],
     }
     res = {
       status: jest.fn().mockReturnThis(),
@@ -98,7 +98,7 @@ describe('requireAuth - Session Heartbeat Persistence', () => {
     next = jest.fn()
 
     jest.clearAllMocks()
-    ;(JwtAdapter.verify as jest.Mock).mockReturnValue({
+    ;(JwtAdapter.validateToken as jest.Mock).mockResolvedValue({
       type: 'session',
       sessionId: 'session-123',
     })
@@ -128,7 +128,10 @@ describe('requireAuth - Session Heartbeat Persistence', () => {
     })
 
     it('should update session with current IP and location', async () => {
-      req.ip = '10.0.0.50'
+      Object.defineProperty(req, 'ip', {
+        value: '10.0.0.50',
+        configurable: true,
+      })
 
       ;(db.session.findUnique as jest.Mock).mockResolvedValue(mockSession)
       ;(db.session.update as jest.Mock).mockResolvedValue(mockSession)
@@ -155,7 +158,10 @@ describe('requireAuth - Session Heartbeat Persistence', () => {
         lastSeenAt: new Date(Date.now() - 1 * 60 * 1000), // 1 minute ago
       }
 
-      req.ip = '192.168.2.1' // Different IP
+      Object.defineProperty(req, 'ip', {
+        value: '192.168.2.1',
+        configurable: true,
+      })
 
       ;(db.session.findUnique as jest.Mock).mockResolvedValue(sessionWithOldIP)
       ;(db.session.update as jest.Mock).mockResolvedValue(sessionWithOldIP)
@@ -260,7 +266,10 @@ describe('requireAuth - Session Heartbeat Persistence', () => {
       })
 
       // First request
-      req.ip = firstRequestIp
+      Object.defineProperty(req, 'ip', {
+        value: firstRequestIp,
+        configurable: true,
+      })
       await requireAuth(req as Request, res as Response, next)
 
       expect(db.session.update).toHaveBeenCalledWith(
@@ -275,7 +284,10 @@ describe('requireAuth - Session Heartbeat Persistence', () => {
       jest.clearAllMocks()
 
       // Second request (should see updated state from first)
-      req.ip = secondRequestIp
+      Object.defineProperty(req, 'ip', {
+        value: secondRequestIp,
+        configurable: true,
+      })
       ;(db.session.findUnique as jest.Mock).mockResolvedValue(
         currentSessionState
       )

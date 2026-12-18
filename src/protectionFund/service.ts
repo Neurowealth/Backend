@@ -206,9 +206,7 @@ export async function reviewCoverageEvent(
   // #758 — dual-review: the admin who declared the event cannot review it.
   // The route maps this to 403.
   if (event.declaredBy === reviewedBy)
-    throw new Error(
-      'Reviewer must be a different admin than the declarer'
-    )
+    throw new Error('Reviewer must be a different admin than the declarer')
 
   const updated = await db.coverageEvent.update({
     where: { id: eventId },
@@ -383,23 +381,7 @@ export async function executePayout(claimId: string) {
       `User ${claim.userId} wallet address is not a valid Stellar public key`
     )
 
-  const outboxOp = await enqueueOutboxOp(db, {
-    userId: claim.userId,
-    kind: 'WITHDRAW',
-    actor: 'SYSTEM',
-    idempotencyKey: `PROTECTION_FUND_PAYOUT:${claimId}`,
-    payload: {
-      method: 'protection_fund_payout',
-      userId: claim.userId,
-      userAddress: user.walletAddress,
-      amount: Number(claim.payoutAmount),
-      assetSymbol: 'USDC',
-      claimId,
-      eventId: claim.eventId,
-    },
-    priority: 'CRITICAL',
-  })
-
+  const outboxOp = await db.$transaction(async (tx) => {
     const assetSymbol = config.protectionFund.defaultAssetSymbol
     // Guard the decrement on the balance itself: a fund that cannot cover the
     // payout leaves the claim PENDING (the transaction rolls back) rather than
@@ -446,6 +428,8 @@ export async function executePayout(claimId: string) {
 
     return outboxOp
   })
+
+  return outboxOp
 }
 
 // ─── Queries ────────────────────────────────────────────────────────────────

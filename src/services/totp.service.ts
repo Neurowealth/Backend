@@ -163,21 +163,21 @@ export async function beginTotpEnrollment(
 
   // Generate 20 random bytes as the TOTP shared secret
   const raw = randomBytes(20)
-  
+
   // Store the base64 representation as plaintext for encryption
   const secretBase64 = raw.toString('base64')
-  
+
   // Encrypt the base64 secret using AES-256-GCM
   const secretEncrypted = encryptSecret(secretBase64)
-  
+
   await db.totpCredential.upsert({
     where: { userId },
-    create: { 
-      userId, 
+    create: {
+      userId,
       secretEncrypted,
       // iv and authTag are now embedded in secretEncrypted payload
-      iv: '', 
-      authTag: '' 
+      iv: '',
+      authTag: '',
     },
     update: { secretEncrypted, verifiedAt: null },
   })

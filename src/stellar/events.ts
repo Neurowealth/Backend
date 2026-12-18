@@ -2,7 +2,7 @@ import { rpc, scValToNative, xdr } from '@stellar/stellar-sdk'
 import { TransactionType, TransactionStatus, Network } from '@prisma/client'
 import db from '../db'
 import { Decimal } from '@prisma/client/runtime/library'
-import { getResilientClient } from './client'
+import { getResilientClient, getRpcServer } from './client'
 import {
   ContractEvent,
   DepositEvent,
@@ -698,6 +698,7 @@ function toContractEvents(
             : VAULT_CONTRACT_ID,
         topics,
         value: event.value,
+        eventIndex: parseEventIndex((event as { id?: unknown }).id),
       })
     }
   }
@@ -705,12 +706,9 @@ function toContractEvents(
 }
 
 /** Ascending-ledger batches: a ledger is only "done" once all its events are. */
-function groupEventsByLedger(
+async function groupEventsByLedger(
   events: ContractEvent[]
 ): Promise<{ success: boolean; failedCount: number }> {
-  const start = Date.now()
-  let processedCount = 0
-
   const start = Date.now()
   logger.info(
     `[Batch Processing] Attempting to process ${events.length} events`
@@ -753,8 +751,14 @@ function groupEventsByLedger(
  */
 export async function processEventBatch(
   events: ContractEvent[]
-): Promise<void> {
-  await processEventBatchWithResult(events)
+): Promise<{ success: boolean; failedCount: number }> {
+  return processEventBatchWithResult(events)
+}
+
+export async function processEventBatchWithResult(
+  events: ContractEvent[]
+): Promise<{ success: boolean; failedCount: number }> {
+  return groupEventsByLedger(events)
 }
 
 /**
@@ -859,7 +863,6 @@ async function fetchAllEventsInRange(
           eventIndex: parseEventIndex((event as { id?: unknown }).id),
         })
       }
-      safeLedger = ledger
     }
 
     const nextCursor = response.cursor

@@ -85,7 +85,9 @@ describe('Protection fund pre-window deposits (#887)', () => {
           findUnique: jest.fn().mockResolvedValue({ amount: '50000' }),
         },
         coverageClaim: {
-          aggregate: jest.fn().mockResolvedValue({ _sum: { payoutAmount: '0' } }),
+          aggregate: jest
+            .fn()
+            .mockResolvedValue({ _sum: { payoutAmount: '0' } }),
           create: jest.fn(async ({ data }: any) => {
             const claim = { id: `claim-${createdClaims.length + 1}`, ...data }
             createdClaims.push(claim)

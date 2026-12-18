@@ -89,9 +89,7 @@ jest.mock('../../../src/protectionFund/service', () => ({
         )
       }
       if (store.event.declaredBy === reviewedBy) {
-        throw new Error(
-          'Reviewer must be a different admin than the declarer'
-        )
+        throw new Error('Reviewer must be a different admin than the declarer')
       }
       store.event = {
         ...store.event,

@@ -3,23 +3,26 @@ describe('messaging env aliases (#700)', () => {
 
   function resolveMessaging(env: NodeJS.ProcessEnv) {
     return {
-      maxRetries: parseInt(env.MESSAGING_MAX_RETRIES || '3'),
+      maxRetries: parseInt(env.MESSAGING_MAX_RETRIES || '3', 10),
       baseDelayMs: parseInt(
         env.MESSAGING_BASE_DELAY_MS ||
           env.MESSAGING_RETRY_BASE_DELAY_MS ||
-          '1000'
+          '1000',
+        10
       ),
       maxDelayMs: parseInt(
         env.MESSAGING_MAX_DELAY_MS ||
           env.MESSAGING_RETRY_MAX_DELAY_MS ||
-          '30000'
+          '30000',
+        10
       ),
       retryIntervalMs: parseInt(
         env.MESSAGING_RETRY_INTERVAL_MS ||
           env.MESSAGING_SWEEP_INTERVAL_MS ||
-          '60000'
+          '60000',
+        10
       ),
-      dlqAlertThreshold: parseInt(env.MESSAGING_DLQ_ALERT_THRESHOLD || '5'),
+      dlqAlertThreshold: parseInt(env.MESSAGING_DLQ_ALERT_THRESHOLD || '5', 10),
     }
   }
 

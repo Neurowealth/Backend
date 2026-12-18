@@ -303,8 +303,18 @@ describe('Analytics Metrics Pure Module', () => {
       // Yield earned is 0 throughout.
       const seriesWithMidWindowDeposit: ValuePoint[] = [
         { timestampMs: 0, value: 100, principalAmount: 100, yieldAmount: 0 },
-        { timestampMs: DAY_MS, value: 200, principalAmount: 200, yieldAmount: 0 },
-        { timestampMs: 2 * DAY_MS, value: 200, principalAmount: 200, yieldAmount: 0 },
+        {
+          timestampMs: DAY_MS,
+          value: 200,
+          principalAmount: 200,
+          yieldAmount: 0,
+        },
+        {
+          timestampMs: 2 * DAY_MS,
+          value: 200,
+          principalAmount: 200,
+          yieldAmount: 0,
+        },
       ]
 
       const returns = computePeriodReturns(seriesWithMidWindowDeposit)

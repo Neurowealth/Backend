@@ -23,12 +23,18 @@ export async function runUserWebhookDispatch(): Promise<void> {
       const durationMs = Date.now() - start
 
       if (result.processed > 0) {
-        logBackgroundJob(JOB_NAME, 'success', durationMs / 1000, correlationId, {
-          processed: result.processed,
-          delivered: result.delivered,
-          retried: result.retried,
-          failed: result.failed,
-        })
+        logBackgroundJob(
+          JOB_NAME,
+          'success',
+          durationMs / 1000,
+          correlationId,
+          {
+            processed: result.processed,
+            delivered: result.delivered,
+            retried: result.retried,
+            failed: result.failed,
+          }
+        )
       }
       recordJobSuccess(JOB_NAME, durationMs)
     } catch (error) {

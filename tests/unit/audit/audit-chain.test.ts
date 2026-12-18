@@ -154,7 +154,10 @@ describe('audit chain', () => {
       blockType: 'ADMIN_BATCH',
       createdAt: new Date('2026-01-01T00:00:01.000Z'),
       height: 1,
-      payloads: [{ kind: 'admin_purge', id: 1 }, { kind: 'admin_purge', id: 2 }],
+      payloads: [
+        { kind: 'admin_purge', id: 1 },
+        { kind: 'admin_purge', id: 2 },
+      ],
     })
 
     const blocks = [

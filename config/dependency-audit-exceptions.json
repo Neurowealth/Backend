@@ -2,54 +2,6 @@
   "schemaVersion": 1,
   "exceptions": [
     {
-      "advisory": "@grpc/grpc-js",
-      "owner": "@BernardOnuh",
-      "reason": "Pending patch update in dependabot PR #582; internal gRPC exposure only",
-      "expiresOn": "2026-11-30"
-    },
-    {
-      "advisory": "@opentelemetry/auto-instrumentations-node",
-      "owner": "@BernardOnuh",
-      "reason": "Transitive dependency on OpenTelemetry instrumentations; upgrade planned in P3 roadmap",
-      "expiresOn": "2026-11-30"
-    },
-    {
-      "advisory": "GHSA-qqmp-wf37-98f9",
-      "owner": "@BernardOnuh",
-      "reason": "OpenTelemetry database username span attribute exposure; tracked in P3 upgrade plan",
-      "expiresOn": "2026-11-30"
-    },
-    {
-      "advisory": "brace-expansion",
-      "owner": "@BernardOnuh",
-      "reason": "Transitive dependency via glob tooling; pending upstream release",
-      "expiresOn": "2026-11-30"
-    },
-    {
-      "advisory": "ip-address",
-      "owner": "@BernardOnuh",
-      "reason": "Transitive dependency; pending upstream patch",
-      "expiresOn": "2026-11-30"
-    },
-    {
-      "advisory": "minimatch",
-      "owner": "@BernardOnuh",
-      "reason": "Transitive dependency via gaxios; pending patch",
-      "expiresOn": "2026-11-30"
-    },
-    {
-      "advisory": "proxy-addr",
-      "owner": "@BernardOnuh",
-      "reason": "proxy-addr IPv4-mapped IPv6 trust subnet issue; pending express upgrade",
-      "expiresOn": "2026-11-30"
-    },
-    {
-      "advisory": "smol-toml",
-      "owner": "@BernardOnuh",
-      "reason": "smol-toml quadratic parse issue; non-user-facing config parser",
-      "expiresOn": "2026-11-30"
-    },
-    {
       "advisory": "follow-redirects",
       "owner": "@BernardOnuh",
       "reason": "GHSA-mrwp-f3q8-3g9p: follow-redirects credentials leak via proxy; no direct user-facing HTTP proxy usage. Fix tracked in Dependabot PR",
@@ -60,12 +12,6 @@
       "owner": "@BernardOnuh",
       "reason": "GHSA-4vjg-vx72-qq4g / GHSA-7648-jmwf-vw7j / GHSA-3f7j-7jwc-fxfj: systeminformation command injection; used only in internal monitoring, not exposed to untrusted input. Fix tracked in Dependabot PR",
       "expiresOn": "2027-02-28"
-    },
-    {
-      "advisory": "@opentelemetry/instrumentation-http",
-      "owner": "@BernardOnuh",
-      "reason": "GHSA-3v2p-hm54-8qcq: OTel HTTP instrumentation span attribute exposure; same advisory class as GHSA-qqmp-wf37-98f9 already excepted. Fix tracked in P3 upgrade plan",
-      "expiresOn": "2026-11-30"
     },
     {
       "advisory": "gaxios",

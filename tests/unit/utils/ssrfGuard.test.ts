@@ -53,9 +53,9 @@ describe('SSRF Protection Guard', () => {
     })
 
     it('rejects IPv6 Unique Local Addresses (fc00::/7)', async () => {
-      await expect(validateSsrfUrl('https://[fd12:3456:789a::1]/')).rejects.toThrow(
-        /resolves to a private or loopback range/
-      )
+      await expect(
+        validateSsrfUrl('https://[fd12:3456:789a::1]/')
+      ).rejects.toThrow(/resolves to a private or loopback range/)
     })
 
     it('rejects decimal and octal alternative IP representations', async () => {
@@ -70,9 +70,9 @@ describe('SSRF Protection Guard', () => {
     })
 
     it('rejects non-https URLs', async () => {
-      await expect(validateSsrfUrl('http://example.com/webhook')).rejects.toThrow(
-        /Webhook URL must use the https:\/\/ protocol/
-      )
+      await expect(
+        validateSsrfUrl('http://example.com/webhook')
+      ).rejects.toThrow(/Webhook URL must use the https:\/\/ protocol/)
     })
   })
 
@@ -84,9 +84,7 @@ describe('SSRF Protection Guard', () => {
 
       await expect(
         validateSsrfUrl('https://internal.corp.example.com/webhook')
-      ).rejects.toThrow(
-        /resolves to a private or loopback range: 10\.0\.0\.1/
-      )
+      ).rejects.toThrow(/resolves to a private or loopback range: 10\.0\.0\.1/)
 
       expect(dns.promises.lookup).toHaveBeenCalledWith(
         'internal.corp.example.com',
@@ -102,7 +100,9 @@ describe('SSRF Protection Guard', () => {
 
       await expect(
         validateSsrfUrl('https://mixed-resolution.example.com/webhook')
-      ).rejects.toThrow(/resolves to a private or loopback range: 192\.168\.1\.1/)
+      ).rejects.toThrow(
+        /resolves to a private or loopback range: 192\.168\.1\.1/
+      )
     })
 
     it('accepts public hostnames resolving to valid public IPs and pins destination', async () => {
@@ -136,7 +136,9 @@ describe('SSRF Protection Guard', () => {
           method: 'POST',
           body: JSON.stringify({ event: 'ping' }),
         })
-      ).rejects.toThrow(/SSRF: redirect from webhook destination is not allowed/)
+      ).rejects.toThrow(
+        /SSRF: redirect from webhook destination is not allowed/
+      )
 
       // Verify fetch was called with redirect: 'manual'
       expect(global.fetch).toHaveBeenCalledWith(

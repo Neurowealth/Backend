@@ -68,20 +68,25 @@ router.get(
 )
 
 // ── GET /:id — full request + decisions ─────────────────────────────────────
-router.get('/:id', requireAuth, requireSessionAuth, async (req: Request, res: Response) => {
-  try {
-    const request = await getVisibleRequestDetail(
-      req.params.id,
-      req.auth!.userId
-    )
-    if (!request) {
-      return sendNotFound(res, 'Approval request')
+router.get(
+  '/:id',
+  requireAuth,
+  requireSessionAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const request = await getVisibleRequestDetail(
+        req.params.id,
+        req.auth!.userId
+      )
+      if (!request) {
+        return sendNotFound(res, 'Approval request')
+      }
+      res.json({ request })
+    } catch (err) {
+      handleServiceError(res, err, 'Get')
     }
-    res.json({ request })
-  } catch (err) {
-    handleServiceError(res, err, 'Get')
   }
-})
+)
 
 // ── POST /:id/approve ────────────────────────────────────────────────────────
 router.post(

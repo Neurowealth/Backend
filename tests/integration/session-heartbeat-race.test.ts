@@ -6,7 +6,7 @@
  */
 
 import request from 'supertest'
-import app from '../../src/app'
+import app from '../../src/index'
 import db from '../../src/db'
 import { JwtAdapter } from '../../src/config'
 import { Network } from '@prisma/client'
@@ -42,10 +42,11 @@ describe('Session Heartbeat Race Conditions', () => {
     })
 
     // Generate auth token
-    authToken = JwtAdapter.sign({
-      type: 'session',
-      sessionId: testSession.id,
-    })
+    authToken =
+      (await JwtAdapter.generateToken({
+        type: 'session',
+        sessionId: testSession.id,
+      })) ?? ''
   })
 
   afterAll(async () => {

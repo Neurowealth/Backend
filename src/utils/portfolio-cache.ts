@@ -10,7 +10,8 @@ import {
 } from './user-cache-invalidation'
 
 const PORTFOLIO_CACHE_TTL = parseInt(
-  process.env.PORTFOLIO_CACHE_TTL_SECONDS || '60'
+  process.env.PORTFOLIO_CACHE_TTL_SECONDS || '60',
+  10
 )
 
 export { portfolioCacheKey, invalidatePortfolioCache }

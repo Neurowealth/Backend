@@ -179,7 +179,8 @@ export async function getPortfolioRiskTimeseries(
     if (index > 0) {
       const prev = rawSeries[index - 1]!
       if (prev.portfolioValue > 0) {
-        dailyReturn = (curr.yieldAmount - prev.yieldAmount) / prev.portfolioValue
+        dailyReturn =
+          (curr.yieldAmount - prev.yieldAmount) / prev.portfolioValue
         cumIndex *= 1 + dailyReturn
       }
     }
