@@ -52,6 +52,33 @@ describe('HttpClientAdapter', () => {
       expect(fn).toHaveBeenCalledTimes(3) // 1 initial + 2 retries
     })
 
+    it('uses an injectable RNG for deterministic retry jitter', async () => {
+      jest.useFakeTimers()
+      const random = jest.fn(() => 0.5)
+      const deterministicAdapter = new HttpClientAdapter({
+        timeoutMs: 1000,
+        maxRetries: 1,
+        baseDelayMs: 10,
+        maxDelayMs: 100,
+        circuitBreakerThreshold: 10,
+        circuitBreakerResetMs: 100,
+        random,
+      })
+      let attempts = 0
+      const fn = jest.fn().mockImplementation(async () => {
+        attempts++
+        if (attempts === 1) throw new Error('transient')
+        return 'recovered'
+      })
+
+      const resultPromise = deterministicAdapter.execute(fn)
+      await jest.advanceTimersByTimeAsync(7.5)
+
+      await expect(resultPromise).resolves.toBe('recovered')
+      expect(random).toHaveBeenCalledTimes(1)
+      jest.useRealTimers()
+    })
+
     it('should not retry if the circuit breaker opens mid-retry', async () => {
       const lowThresholdAdapter = new HttpClientAdapter({
         timeoutMs: 1000,

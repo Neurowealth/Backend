@@ -2,6 +2,7 @@ import { createCustodialWallet } from '../stellar/wallet'
 import { getRedisClient } from '../config/redis'
 import { logger } from '../utils/logger'
 import { randomCode, randomUUID } from '../utils/rng'
+import { emitSecurityAuditEvent } from '../utils/security-audit'
 import {
   RedisLockAcquisitionError,
   consumeSharedJson,
@@ -204,6 +205,9 @@ export async function createLinkCode(chatId: string): Promise<string> {
         { chatId, expiresAt },
         TELEGRAM_LINK_CODE_TTL_MS
       )
+      emitSecurityAuditEvent('telegram', 'link_code_generate', 'success', {
+        chatId,
+      })
       return code
     } catch (error) {
       logger.warn('[Telegram] Failed to store link code in shared state', {
@@ -213,6 +217,9 @@ export async function createLinkCode(chatId: string): Promise<string> {
   }
 
   linkCodes.set(code, { code, chatId, expiresAt })
+  emitSecurityAuditEvent('telegram', 'link_code_generate', 'success', {
+    chatId,
+  })
   return code
 }
 
@@ -225,13 +232,24 @@ export async function consumeLinkCode(code: string): Promise<string | null> {
         chatId: string
         expiresAt?: number
       }>(redis, redisLinkKey(code))
-      if (!record) return null
+      if (!record) {
+        emitSecurityAuditEvent('telegram', 'link_verify', 'failure', {
+          reason: 'invalid_or_expired',
+        })
+        return null
+      }
       if (
         typeof record.expiresAt === 'number' &&
         record.expiresAt <= Date.now()
       ) {
+        emitSecurityAuditEvent('telegram', 'link_verify', 'failure', {
+          reason: 'expired',
+        })
         return null
       }
+      emitSecurityAuditEvent('telegram', 'link_verify', 'success', {
+        chatId: record.chatId,
+      })
       return record.chatId
     } catch (error) {
       logger.warn('[Telegram] Failed to consume link code from Redis', {
@@ -241,9 +259,22 @@ export async function consumeLinkCode(code: string): Promise<string | null> {
   }
 
   const record = linkCodes.get(code)
-  if (!record) return null
+  if (!record) {
+    emitSecurityAuditEvent('telegram', 'link_verify', 'failure', {
+      reason: 'invalid_or_expired',
+    })
+    return null
+  }
   linkCodes.delete(code)
-  if (Date.now() > record.expiresAt) return null
+  if (Date.now() > record.expiresAt) {
+    emitSecurityAuditEvent('telegram', 'link_verify', 'failure', {
+      reason: 'expired',
+    })
+    return null
+  }
+  emitSecurityAuditEvent('telegram', 'link_verify', 'success', {
+    chatId: record.chatId,
+  })
   return record.chatId
 }
 
@@ -258,6 +289,10 @@ export async function linkTelegramChat(
     attemptRecord.resetAt > now &&
     attemptRecord.count >= TELEGRAM_LINK_MAX_ATTEMPTS
   ) {
+    emitSecurityAuditEvent('telegram', 'link_verify', 'lockout', {
+      chatId,
+      reason: 'attempt_limit',
+    })
     throw new Error('Too many invalid link attempts. Please try again later.')
   }
 
@@ -272,6 +307,10 @@ export async function linkTelegramChat(
           ? attemptRecord.resetAt
           : now + TELEGRAM_LINK_ATTEMPT_WINDOW_MS,
     })
+    emitSecurityAuditEvent('telegram', 'link_verify', 'failure', {
+      chatId,
+      reason: 'invalid_or_expired',
+    })
     throw new Error('Invalid or expired link code')
   }
 
@@ -279,6 +318,9 @@ export async function linkTelegramChat(
   const user = await createOrGetTelegramUser(chatId)
   user.linked = true
   await persistTelegramUser(user)
+  emitSecurityAuditEvent('telegram', 'link_verify', 'success', {
+    chatId,
+  })
   return user
 }
 

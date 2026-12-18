@@ -10,6 +10,8 @@ import {
   verifyOtp,
 } from '../../../src/whatsapp/userManager'
 import { createCustodialWallet } from '../../../src/stellar/wallet'
+import { logger } from '../../../src/utils/logger'
+import { runWithCorrelationIdAsync } from '../../../src/utils/correlation'
 
 const mockGetRedisClient = jest.fn()
 jest.mock('../../../src/config/redis', () => ({
@@ -138,6 +140,53 @@ describe('WhatsApp user manager shared-state behavior (#1016)', () => {
     ])
     expect(results.filter(Boolean)).toHaveLength(1)
     expect(getUserForTests('+15551234567')?.verified).toBe(true)
+  })
+
+  it('emits secret-free structured OTP audit hooks with correlation IDs', async () => {
+    await createOrGetUser('+15551234567')
+    const code = await runWithCorrelationIdAsync('whatsapp-request-1', () =>
+      generateOtp('+15551234567')
+    )
+
+    expect(logger.info).toHaveBeenCalledWith(
+      '[Security Audit]',
+      expect.objectContaining({
+        event: 'security.whatsapp.otp_generate',
+        outcome: 'success',
+        correlationId: 'whatsapp-request-1',
+        phone: '+15551234567',
+      })
+    )
+
+    await runWithCorrelationIdAsync('whatsapp-request-2', () =>
+      verifyOtp('+15551234567', '000000')
+    )
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[Security Audit]',
+      expect.objectContaining({
+        event: 'security.whatsapp.otp_verify',
+        outcome: 'failure',
+        correlationId: 'whatsapp-request-2',
+      })
+    )
+
+    const wrongCode = code === '000000' ? '111111' : '000000'
+    for (let i = 0; i < WHATSAPP_OTP_MAX_ATTEMPTS - 1; i++) {
+      await verifyOtp('+15551234567', wrongCode)
+    }
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[Security Audit]',
+      expect.objectContaining({
+        event: 'security.whatsapp.otp_verify',
+        outcome: 'lockout',
+      })
+    )
+
+    const auditPayloads = [
+      ...(logger.info as jest.Mock).mock.calls,
+      ...(logger.warn as jest.Mock).mock.calls,
+    ].map((call) => call[1])
+    expect(JSON.stringify(auditPayloads)).not.toContain(code)
   })
 
   it('rejects a wrong code without consuming the pending OTP', async () => {
