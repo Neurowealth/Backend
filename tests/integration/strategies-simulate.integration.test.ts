@@ -66,6 +66,7 @@ jest.mock('../../src/agent/scanner', () => ({
 
 import db from '../../src/db'
 import strategiesRouter from '../../src/routes/strategies'
+import { scanAllProtocols } from '../../src/agent/scanner'
 
 const mockDb = db as any
 
@@ -230,5 +231,90 @@ describe('POST /api/v1/strategies/simulate — validation', () => {
     })
     // Crosses the validator cap -> rejected before the service sees it.
     expect(res.status).toBe(400)
+  })
+})
+
+describe('#870 — POST /api/v1/strategies/simulate exposureCaps & defaultMaxFraction', () => {
+  beforeEach(() => {
+    jest.mocked(scanAllProtocols).mockResolvedValue([
+      {
+        name: 'Blend',
+        apy: 5,
+        assetSymbol: 'USDC',
+        lastUpdated: new Date('2026-01-10T00:00:00.000Z'),
+        isAvailable: true,
+      },
+      {
+        name: 'Luma',
+        apy: 20,
+        assetSymbol: 'USDC',
+        lastUpdated: new Date('2026-01-10T00:00:00.000Z'),
+        isAvailable: true,
+      },
+    ])
+    mockDb.position.findMany.mockResolvedValue([
+      positionRow({ protocolName: 'Blend', currentValue: '50000.000000' }),
+    ])
+  })
+
+  it('returns exposureCaps and defaultMaxFraction in effectiveConfig for a capped strategy', async () => {
+    mockDb.user.findUnique.mockResolvedValue(
+      userRow({
+        strategyConfig: {
+          exposureCaps: { Luma: { maxFraction: 0.4, maxAbsolute: '25000' } },
+          defaultMaxFraction: 0.6,
+        },
+      })
+    )
+
+    const res = await postSimulate({ historyWindowDays: 30 })
+
+    expect(res.status).toBe(200)
+    expect(res.body.effectiveConfig.exposureCaps).toEqual({
+      Luma: { maxFraction: 0.4, maxAbsolute: '25000' },
+    })
+    expect(res.body.effectiveConfig.defaultMaxFraction).toBe(0.6)
+  })
+
+  it('produces different simulationToken values for otherwise identical simulations with different caps', async () => {
+    jest.useFakeTimers({ now: new Date('2026-01-10T12:00:00.000Z') })
+    try {
+      const resA = await postSimulate({
+        strategy: 'MAX_YIELD',
+        defaultMaxFraction: 0.4,
+        exposureCaps: { Luma: { maxFraction: 0.3 } },
+      })
+      const resB = await postSimulate({
+        strategy: 'MAX_YIELD',
+        defaultMaxFraction: 0.7,
+        exposureCaps: { Luma: { maxFraction: 0.6 } },
+      })
+
+      expect(resA.status).toBe(200)
+      expect(resB.status).toBe(200)
+      expect(resA.body.asOf).toBe(resB.body.asOf)
+      expect(resA.body.simulationToken).not.toBe(resB.body.simulationToken)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('changes the immediate rebalance decision when exposure caps constrain the target protocol', async () => {
+    const uncapped = await postSimulate({ strategy: 'MAX_YIELD' })
+    expect(uncapped.status).toBe(200)
+    expect(uncapped.body.immediate.action).toBe('rebalance')
+    expect(uncapped.body.immediate.moves).toEqual([
+      { toProtocol: 'Luma', fraction: 1 },
+    ])
+
+    const capped = await postSimulate({
+      strategy: 'MAX_YIELD',
+      exposureCaps: { Luma: { maxFraction: 0.35 } },
+    })
+    expect(capped.status).toBe(200)
+    expect(capped.body.immediate.action).toBe('rebalance')
+    expect(capped.body.immediate.moves).toEqual([
+      { toProtocol: 'Luma', fraction: 0.35 },
+    ])
   })
 })

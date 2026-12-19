@@ -236,6 +236,15 @@ export const strategySimulateSchema = z
       .record(z.string().min(1).max(100), z.number().finite().min(0).max(100))
       .optional(),
     riskCeiling: z.number().int().min(0).max(100).optional(),
+    defaultMaxFraction: z
+      .number()
+      .finite()
+      .gt(0, 'defaultMaxFraction must be greater than 0')
+      .lte(1, 'defaultMaxFraction must be at most 1')
+      .optional(),
+    exposureCaps: z
+      .record(z.string().min(1).max(100), exposureCapOverrideSchema)
+      .optional(),
     followStrategyId: z
       .string()
       .uuid('Invalid strategy ID')
@@ -254,7 +263,9 @@ export const strategySimulateSchema = z
     const hasInline =
       data.strategy != null ||
       data.targetAllocations !== undefined ||
-      data.riskCeiling !== undefined
+      data.riskCeiling !== undefined ||
+      data.exposureCaps !== undefined ||
+      data.defaultMaxFraction !== undefined
     if (data.followStrategyId && hasInline) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

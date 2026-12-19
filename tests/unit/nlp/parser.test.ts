@@ -170,6 +170,36 @@ describe('parseWithRegex amount format (#769)', () => {
       amount: 2500,
       cadence: 'MONTHLY',
     })
+    expect(parseWithRegex('deposit 50 weekly')).toEqual({
+      action: 'create_recurring_deposit',
+      confidence: 1,
+      amount: 50,
+      cadence: 'WEEKLY',
+    })
+    expect(parseWithRegex('deposit 50 biweekly')).toEqual({
+      action: 'create_recurring_deposit',
+      confidence: 1,
+      amount: 50,
+      cadence: 'BIWEEKLY',
+    })
+    expect(parseWithRegex('deposit 50 bi-weekly')).toEqual({
+      action: 'create_recurring_deposit',
+      confidence: 1,
+      amount: 50,
+      cadence: 'BIWEEKLY',
+    })
+    expect(parseWithRegex('deposit 50 monthly')).toEqual({
+      action: 'create_recurring_deposit',
+      confidence: 1,
+      amount: 50,
+      cadence: 'MONTHLY',
+    })
+    expect(parseWithRegex('deposit 50 XLM')).toEqual({
+      action: 'deposit',
+      confidence: 1,
+      amount: 50,
+      currency: 'XLM',
+    })
     expect(parseWithRegex('alert me when Blend apy > 1,000.5')).toEqual(
       expect.objectContaining({
         action: 'alert_create',

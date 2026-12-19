@@ -18,7 +18,8 @@ import db from '../db'
 import { logger } from '../utils/logger'
 import {
   parseStrategyConfig,
-  resolveEffectiveConfig,
+  stricterExposureCaps,
+  stricterDefaultMaxFraction,
   EffectiveStrategyConfig,
   StrategyConfigShape,
 } from '../agent/effectiveStrategy'
@@ -46,6 +47,8 @@ export interface SimulateStrategyRequest {
   strategy?: StrategyName | null
   targetAllocations?: Record<string, number>
   riskCeiling?: number
+  exposureCaps?: Record<string, { maxFraction?: number; maxAbsolute?: string }>
+  defaultMaxFraction?: number
   followStrategyId?: string | null
   historyWindowDays?: number
   assumeInitialDeposit?: boolean
@@ -56,10 +59,7 @@ export interface SimulateStrategyResponse {
   historical: HistoricalSimulationResult
   simulationToken: string
   asOf: string
-  effectiveConfig: Pick<
-    EffectiveStrategyConfig,
-    'strategyName' | 'targetAllocations' | 'riskCeiling'
-  >
+  effectiveConfig: EffectiveStrategyConfig
   dataCaveats: string[]
   label: string
 }
@@ -148,11 +148,17 @@ async function resolveSimulationEffectiveConfig(
     strategyName: req.strategy ?? null,
     targetAllocations: req.targetAllocations,
     riskCeiling: req.riskCeiling,
+    exposureCaps: req.exposureCaps,
+    defaultMaxFraction: req.defaultMaxFraction,
   }
 
   // No inline config, no follow: simulate the caller's current effective config
   // (a "what if nothing changes" baseline).
-  const hasInline = req.strategy != null || req.targetAllocations !== undefined
+  const hasInline =
+    req.strategy != null ||
+    req.targetAllocations !== undefined ||
+    req.exposureCaps !== undefined ||
+    req.defaultMaxFraction !== undefined
   const useFollow = Boolean(req.followStrategyId) || !hasInline
 
   const base = useFollow ? hypotheticalFollow : submitted
@@ -170,6 +176,17 @@ async function resolveSimulationEffectiveConfig(
     riskCeiling: stricter(
       submitted.riskCeiling,
       stricter(base?.riskCeiling, ctx.own.riskCeiling)
+    ),
+    exposureCaps: stricterExposureCaps(
+      submitted.exposureCaps,
+      stricterExposureCaps(base?.exposureCaps, ctx.own.exposureCaps)
+    ),
+    defaultMaxFraction: stricterDefaultMaxFraction(
+      submitted.defaultMaxFraction,
+      stricterDefaultMaxFraction(
+        base?.defaultMaxFraction,
+        ctx.own.defaultMaxFraction
+      )
     ),
   }
 
@@ -390,6 +407,8 @@ export async function simulateStrategy(
       strategyName: effectiveConfig.strategyName,
       targetAllocations: effectiveConfig.targetAllocations,
       riskCeiling: effectiveConfig.riskCeiling,
+      exposureCaps: effectiveConfig.exposureCaps,
+      defaultMaxFraction: effectiveConfig.defaultMaxFraction,
     },
     dataCaveats: historical.dataCaveats,
     label: SIMULATION_LABEL,
