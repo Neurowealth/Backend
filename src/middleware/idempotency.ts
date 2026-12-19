@@ -33,6 +33,14 @@ const IDEM_MAX_BODY_BYTES = parseInt(
   10
 )
 
+/**
+ * Normalizes a response body into a Prisma JSON-compatible value before
+ * persistence, instead of an `as any` cast: round-trips through
+ * `JSON.stringify`/`JSON.parse` so non-serializable payloads (circular
+ * refs, BigInt, etc.) fall into the catch below rather than reaching
+ * Prisma, and stores an explicit marker if the serialized body exceeds
+ * `maxBytes` (#982).
+ */
 export function toPersistedJsonValue(
   value: unknown,
   maxBytes: number = IDEM_MAX_BODY_BYTES

@@ -285,7 +285,8 @@ export const urlencodedBodyParser = express.urlencoded({
 /**
  * Custom 413 handler — placed after the body parsers in the middleware chain.
  * Express emits a SyntaxError / PayloadTooLargeError for oversized bodies;
- * this converts those into a consistent JSON response.
+ * this converts those into a consistent JSON response. `err` is typed
+ * `unknown` rather than `any` (#981): narrowed below to `HttpErrorLike`.
  */
 export function payloadSizeErrorHandler(
   err: unknown,

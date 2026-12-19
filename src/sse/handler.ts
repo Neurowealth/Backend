@@ -8,6 +8,9 @@ import { REPLAY_PAGE_LIMIT, readAfterSeq } from '../events/store'
 import { countSseConnectionsFor, registerSseConnection } from './registry'
 import { type UserEventTopic, type UserEventEnvelope } from '../events/types'
 
+// Narrow shapes for the expected query/header fields instead of casting
+// `req.query`/`req.headers` to `any` (#980); values are further validated
+// below via `firstString`/`parseSafeEventSeq` before use.
 type SseQuery = {
   topics?: string | string[]
   afterSeq?: string | string[]
