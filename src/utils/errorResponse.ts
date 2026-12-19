@@ -204,15 +204,35 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** True when the body is already in the canonical ErrorResponse shape. */
+function isAlreadyNormalized(obj: Record<string, unknown>): boolean {
+  return (
+    typeof obj.status === 'number' &&
+    typeof obj.code === 'string' &&
+    typeof obj.message === 'string' &&
+    typeof obj.requestId === 'string' &&
+    typeof obj.timestamp === 'string'
+  )
+}
+
 export interface NormalizeOptions {
   /** Replace 500 messages with a generic one and drop details. */
   sanitizeInternal: boolean
 }
 
 /**
- * Convert any error body a handler produced — `{ error: 'msg' }`,
- * `{ error: { code, message } }`, `{ message }`, a bare string, etc. — into
- * the canonical ErrorResponse shape.
+ * Convert any error body a handler produced into the canonical ErrorResponse
+ * shape.
+ *
+ * Handled shapes:
+ *   - Already-canonical `{ status, code, message, requestId, timestamp }` — returned as-is
+ *     (or with 500 message sanitized) to avoid double-wrapping.
+ *   - Plain objects with `{ error, message, code, details, … }` — fields merged.
+ *   - `{ error: { code, message, details } }` — nested object extracted.
+ *   - Bare string — used as `message`.
+ *   - Arrays — stored as `details`; message falls back to HTTP default.
+ *   - `null` / `undefined` / primitives — message falls back to HTTP default.
+ *   - Stream / SSE error objects lacking the envelope — treated as plain objects.
  */
 export function normalizeErrorBody(
   status: number,
@@ -220,6 +240,34 @@ export function normalizeErrorBody(
   requestId: string,
   options: NormalizeOptions
 ): ErrorResponse & Record<string, unknown> {
+  // ── Already-canonical ──────────────────────────────────────────────────────
+  if (isPlainObject(body) && isAlreadyNormalized(body)) {
+    // Only sanitize the 500 message; leave everything else untouched.
+    if (status === 500 && options.sanitizeInternal) {
+      return {
+        ...(body as ErrorResponse & Record<string, unknown>),
+        message: INTERNAL_ERROR_MESSAGE,
+        error: INTERNAL_ERROR_MESSAGE,
+        details: undefined,
+        code: ErrorCodes.INTERNAL_ERROR,
+      }
+    }
+    return body as ErrorResponse & Record<string, unknown>
+  }
+
+  // ── Array payload ──────────────────────────────────────────────────────────
+  if (Array.isArray(body)) {
+    const details = body as unknown[]
+    return buildErrorResponse(
+      status,
+      codeForStatus(status),
+      messageForStatus(status),
+      requestId,
+      status === 500 && options.sanitizeInternal ? undefined : details
+    )
+  }
+
+  // ── Plain-object (normal handler output) ───────────────────────────────────
   const obj = isPlainObject(body) ? body : {}
   const nested = isPlainObject(obj.error) ? obj.error : undefined
 
