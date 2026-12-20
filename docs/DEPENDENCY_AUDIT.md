@@ -9,7 +9,7 @@ remediation plan needed for production readiness. Refs
 | **Last audited** | 2026-09-27                                                                         |
 | **Next review**  | 2026-10-27 (monthly, and whenever CI's audit gate fails)                           |
 | **Owner**        | Backend maintainers ([CODEOWNERS](../.github/CODEOWNERS): @BernardOnuh)            |
-| **Tree size**    | 29 runtime + 25 dev direct deps; 434 packages in the production tree, 847 in total |
+| **Tree size**    | 31 runtime + 22 dev direct deps; 458 packages in the production tree, 868 in total |
 
 ## How to re-run the audit
 
@@ -105,6 +105,10 @@ exit condition is met.
 - Moved `@types/node-cron` and `@types/supertest` from `dependencies` to
   `devDependencies`. They are compile-time only but were being installed into
   the production image by `npm ci --omit=dev`.
+- Removed `@types/bcryptjs` and `@types/node-cron`: `bcryptjs` 3.x and
+  `node-cron` 4.x ship their own TypeScript declarations, so the DefinitelyTyped
+  packages were redundant. The `node-cron` DefinitelyTyped package also
+  describes the older v3 API.
 - Added the `audit:deps` / `outdated:deps` npm scripts and a weekly
   non-blocking `dependency-audit` workflow.
 
@@ -153,14 +157,12 @@ packages. Non-breaking updates are picked up by Dependabot's grouped weekly PRs.
 | ---------------------------------- | --------- | --------- | ----------- | ----------------------------- | ---------------- |
 | `@aws-sdk/client-ssm`              | ^3.1120.0 | 3.1120.0  | 3.1141.0    | non-breaking update available | Secrets tooling  |
 | `@redocly/cli`                     | ^2.34.0   | 2.49.0    | 2.54.3      | non-breaking update available | OpenAPI lint     |
-| `@types/bcryptjs`                  | ^2.4.6    | 2.4.6     | 2.4.6       | current                       | Type definitions |
 | `@types/cors`                      | ^2.8.17   | 2.8.19    | 2.8.19      | current                       | Type definitions |
 | `@types/express`                   | ^4.17.21  | 4.17.25   | 5.0.6       | **breaking update available** | Type definitions |
 | `@types/jest`                      | ^29.5.10  | 29.5.14   | 30.0.0      | **breaking update available** | Type definitions |
 | `@types/js-yaml`                   | ^4.0.9    | 4.0.9     | 4.0.9       | current                       | Type definitions |
 | `@types/jsonwebtoken`              | ^9.0.10   | 9.0.10    | 9.0.10      | current                       | Type definitions |
 | `@types/node`                      | ^20.10.6  | 20.19.43  | 26.6.3      | **breaking update available** | Type definitions |
-| `@types/node-cron`                 | ^3.0.11   | 3.0.11    | 3.0.11      | current                       | Type definitions |
 | `@types/supertest`                 | ^7.2.1    | 7.2.1     | 7.2.1       | current                       | Type definitions |
 | `@types/swagger-ui-express`        | ^4.1.8    | 4.1.8     | 4.1.8       | current                       | Type definitions |
 | `@types/ws`                        | ^8.18.1   | 8.18.1    | 8.18.1      | current                       | Type definitions |

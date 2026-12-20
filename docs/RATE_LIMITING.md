@@ -204,6 +204,22 @@ default. An API key with `rateLimitPerMin: 5` is told it has 5, so a client
 that reads the header to schedule its retries does not keep hammering a
 5/min endpoint believing it has 100.
 
+## Rate-limit metrics
+
+`rate_limit_requests_total{route_group,limiter_type,principal_type,outcome}`
+counts requests evaluated by a limiter. `outcome` is `allowed` or `blocked`;
+trusted bypasses and explicitly skipped requests are not counted. The existing
+`rate_limit_hits_total` remains a blocked-request-only counter for alert
+compatibility.
+
+The system overview Grafana dashboard graphs both outcomes per route group.
+Useful PromQL queries:
+
+```promql
+sum by (route_group, outcome) (rate(rate_limit_requests_total[5m]))
+sum by (route_group) (rate(rate_limit_requests_total{outcome="blocked"}[5m]))
+```
+
 ---
 
 ## Adding a route

@@ -88,4 +88,23 @@ describe('rate limit metrics', () => {
       }),
     ])
   })
+
+  it('does not count requests explicitly skipped by the limiter', async () => {
+    const app = express()
+    app.use(
+      buildRateLimiter({
+        windowMs: 60_000,
+        max: 1,
+        limiterType: 'metrics-test',
+        tier: 'global',
+        skip: () => true,
+      })
+    )
+    app.get('/test', (_req, res) => res.status(200).json({ ok: true }))
+
+    const response = await request(app).get('/test')
+
+    expect(response.status).toBe(200)
+    expect((await rateLimitRequestsTotal.get()).values).toEqual([])
+  })
 })

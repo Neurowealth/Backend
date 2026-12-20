@@ -80,7 +80,9 @@ If `job_completion_status == 0` for any job:
 
 ### Step 3: Manual Execution & Recovery
 
-Once the root cause is resolved, force an immediate retry run of the job or wait for the next scheduled tick. Scheduled jobs automatically resume on the next tick or process restart.
+Once the root cause is resolved, the job runs again at its next scheduled
+interval. If an immediate run is required, restart the service using the
+deployment procedure; scheduled jobs run once on process start.
 
 ---
 
