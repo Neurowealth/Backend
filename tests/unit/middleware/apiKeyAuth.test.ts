@@ -7,8 +7,28 @@ import {
   parseUserApiKeyToken,
   isUserApiKeyToken,
   requireScope,
+  authenticateApiKey,
 } from '../../../src/middleware/apiKeyAuth'
 import { Request, Response, NextFunction } from 'express'
+import bcrypt from 'bcryptjs'
+import db from '../../../src/db'
+
+jest.mock('../../../src/db', () => ({
+  __esModule: true,
+  default: {
+    userApiKey: {
+      findFirst: jest.fn(),
+      update: jest.fn().mockReturnValue({ catch: jest.fn() }),
+    },
+  },
+}))
+
+jest.mock('bcryptjs', () => ({
+  __esModule: true,
+  default: {
+    compare: jest.fn(),
+  },
+}))
 
 describe('User API Key auth (#374)', () => {
   describe('parseUserApiKeyToken', () => {
@@ -273,6 +293,164 @@ describe('User API Key auth (#374)', () => {
         requireScope('portfolio:read')(req as Request, res as Response, next)
         expect(next).toHaveBeenCalled()
       })
+    })
+  })
+
+  describe('authenticateApiKey (#979)', () => {
+    const findFirst = (
+      db as unknown as {
+        userApiKey: { findFirst: jest.Mock }
+      }
+    ).userApiKey.findFirst
+    const compare = bcrypt.compare as jest.Mock
+
+    let req: Partial<Request>
+    let res: Partial<Response>
+    let next: NextFunction
+
+    const activeUser = {
+      id: 'user-1',
+      isActive: true,
+      walletAddress: 'GABC',
+      network: 'testnet',
+    }
+
+    beforeEach(() => {
+      jest.clearAllMocks()
+      req = {
+        header: jest.fn().mockReturnValue('Bearer nwk_key1_secret'),
+        ip: '127.0.0.1',
+      }
+      res = {
+        status: jest.fn().mockReturnThis(),
+        json: jest.fn(),
+      }
+      next = jest.fn()
+    })
+
+    it('rejects a revoked or unknown key: findFirst excludes revokedAt and returns null', async () => {
+      findFirst.mockResolvedValueOnce(null)
+      await authenticateApiKey(req as Request, res as Response, next)
+
+      expect(findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ revokedAt: null }),
+        })
+      )
+      expect(res.status).toHaveBeenCalledWith(401)
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Invalid or revoked API key',
+      })
+      expect(next).not.toHaveBeenCalled()
+    })
+
+    it('rejects a key whose expiresAt is already in the past (defense in depth beyond the query filter)', async () => {
+      findFirst.mockResolvedValueOnce({
+        id: 'key-1',
+        hash: 'hashed',
+        scopes: ['portfolio:read'],
+        allowWithdrawals: false,
+        ipAllowlist: [],
+        expiresAt: new Date(Date.now() - 1000),
+        user: activeUser,
+      })
+      await authenticateApiKey(req as Request, res as Response, next)
+
+      expect(res.status).toHaveBeenCalledWith(401)
+      expect(res.json).toHaveBeenCalledWith({ error: 'key_expired' })
+      expect(next).not.toHaveBeenCalled()
+      expect(compare).not.toHaveBeenCalled()
+    })
+
+    it('rejects a key whose secret does not match the stored hash', async () => {
+      findFirst.mockResolvedValueOnce({
+        id: 'key-1',
+        hash: 'hashed',
+        scopes: ['portfolio:read'],
+        allowWithdrawals: false,
+        ipAllowlist: [],
+        expiresAt: null,
+        user: activeUser,
+      })
+      compare.mockResolvedValueOnce(false)
+      await authenticateApiKey(req as Request, res as Response, next)
+
+      expect(res.status).toHaveBeenCalledWith(401)
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Invalid or revoked API key',
+      })
+      expect(next).not.toHaveBeenCalled()
+    })
+
+    it('rejects a key belonging to a deactivated user', async () => {
+      findFirst.mockResolvedValueOnce({
+        id: 'key-1',
+        hash: 'hashed',
+        scopes: ['portfolio:read'],
+        allowWithdrawals: false,
+        ipAllowlist: [],
+        expiresAt: null,
+        user: { ...activeUser, isActive: false },
+      })
+      compare.mockResolvedValueOnce(true)
+      await authenticateApiKey(req as Request, res as Response, next)
+
+      expect(res.status).toHaveBeenCalledWith(401)
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'User account is inactive',
+      })
+      expect(next).not.toHaveBeenCalled()
+    })
+
+    it('rejects a request from an IP outside the key allowlist', async () => {
+      findFirst.mockResolvedValueOnce({
+        id: 'key-1',
+        hash: 'hashed',
+        scopes: ['portfolio:read'],
+        allowWithdrawals: false,
+        ipAllowlist: ['10.0.0.1'],
+        expiresAt: null,
+        user: activeUser,
+      })
+      compare.mockResolvedValueOnce(true)
+      await authenticateApiKey(req as Request, res as Response, next)
+
+      expect(res.status).toHaveBeenCalledWith(403)
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'IP address not allowed for this key',
+      })
+      expect(next).not.toHaveBeenCalled()
+    })
+
+    it('authenticates a valid, active, non-expired key and sets request auth fields', async () => {
+      findFirst.mockResolvedValueOnce({
+        id: 'key-1',
+        hash: 'hashed',
+        scopes: ['portfolio:read'],
+        allowWithdrawals: true,
+        ipAllowlist: [],
+        expiresAt: null,
+        user: activeUser,
+      })
+      compare.mockResolvedValueOnce(true)
+      await authenticateApiKey(req as Request, res as Response, next)
+
+      expect(next).toHaveBeenCalled()
+      expect(res.status).not.toHaveBeenCalled()
+      expect(req.userId).toBe('user-1')
+      expect(req.authKind).toBe('api_key')
+      expect(req.authScopes).toEqual(['portfolio:read'])
+      expect(req.apiKeyId).toBe('key-1')
+      expect(req.apiKeyAllowWithdrawals).toBe(true)
+    })
+
+    it('rejects a missing or malformed bearer token before ever querying the database', async () => {
+      req.header = jest.fn().mockReturnValue('Bearer not-an-nwk-token')
+      await authenticateApiKey(req as Request, res as Response, next)
+
+      expect(findFirst).not.toHaveBeenCalled()
+      expect(res.status).toHaveBeenCalledWith(401)
+      expect(next).not.toHaveBeenCalled()
     })
   })
 })
