@@ -12,11 +12,14 @@
  */
 
 const mockRecordRateLimitHit = jest.fn()
+const mockRecordRateLimitRequest = jest.fn()
 const mockUpdateRateLimitViolations = jest.fn()
 const mockUserApiKeyFindFirst = jest.fn()
 
 jest.mock('../../src/utils/metrics', () => ({
   recordRateLimitHit: (...args: unknown[]) => mockRecordRateLimitHit(...args),
+  recordRateLimitRequest: (...args: unknown[]) =>
+    mockRecordRateLimitRequest(...args),
   updateRateLimitViolations: (...args: unknown[]) =>
     mockUpdateRateLimitViolations(...args),
 }))

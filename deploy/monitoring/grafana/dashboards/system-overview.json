@@ -280,6 +280,24 @@
           "legendFormat": "wait_ms"
         }
       ]
+    },
+    {
+      "id": 11,
+      "title": "Rate-Limited Requests by Route and Outcome",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "expr": "sum by (route_group, outcome) (rate(rate_limit_requests_total[5m]))",
+          "legendFormat": "{{route_group}} {{outcome}}"
+        }
+      ],
+      "description": "Counts requests admitted or blocked by rate limiters. Trusted bypasses and skipped requests are excluded."
     }
   ]
 }
