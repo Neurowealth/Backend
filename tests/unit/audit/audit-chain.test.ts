@@ -52,6 +52,42 @@ describe('audit chain', () => {
     expect(hashB.startsWith('sha256:')).toBe(true)
   })
 
+  it('accepts the first persisted block at height 1 when it links to the genesis hash', () => {
+    const timestamp = '2026-01-31T00:00:00.000Z'
+    const payloadHash = 'first-retention-batch'
+    const block = {
+      height: 1,
+      prevHash: GENESIS_AUDIT_HASH,
+      hash: computeAuditHash({
+        height: 1,
+        prevHash: GENESIS_AUDIT_HASH,
+        payloadHash,
+        blockType: 'ANCHOR',
+        timestamp,
+        payloadCount: 2,
+      }),
+      blockType: 'ANCHOR' as AuditBlockType,
+      payloadHash,
+      payloadCount: 2,
+      createdAt: timestamp,
+    }
+
+    expect(verifyAuditChain([block])).toEqual({
+      valid: true,
+      height: 1,
+      blocksChecked: 1,
+    })
+    expect(
+      verifyAuditChain([{ ...block, payloadHash: 'tampered-payload' }])
+    ).toMatchObject({
+      valid: false,
+      height: 1,
+      firstInvalidBlock: expect.objectContaining({
+        reason: expect.stringContaining('Hash mismatch'),
+      }),
+    })
+  })
+
   it('accepts a valid chain and rejects tampering', () => {
     const blocks = [
       {

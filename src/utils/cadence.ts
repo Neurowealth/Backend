@@ -38,3 +38,8 @@ export function cadenceAnchorDay(plan: {
     plan.nextRunAt.getUTCDate()
   )
 }
+
+/** Format a scheduled date independently of the server's locale and timezone. */
+export function formatUtcDate(date: Date): string {
+  return date.toISOString().slice(0, 10)
+}
