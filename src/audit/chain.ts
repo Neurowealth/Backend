@@ -131,38 +131,60 @@ export function verifyAuditChain(blocks: AuditBlockLike[]): {
     const expectedTimestamp = new Date(block.createdAt).toISOString()
 
     if (index === 0) {
-      if (block.height !== 0) {
-        return {
-          valid: false,
-          height: block.height,
-          blocksChecked: index + 1,
-          firstInvalidBlock: {
-            ...block,
-            reason: 'Genesis block must be height 0',
-          },
+      if (block.height === 0) {
+        if (block.prevHash !== GENESIS_AUDIT_HASH) {
+          return {
+            valid: false,
+            height: block.height,
+            blocksChecked: index + 1,
+            firstInvalidBlock: {
+              ...block,
+              reason: 'Genesis prevHash does not match the documented constant',
+            },
+          }
         }
-      }
 
-      if (block.prevHash !== GENESIS_AUDIT_HASH) {
-        return {
-          valid: false,
-          height: block.height,
-          blocksChecked: index + 1,
-          firstInvalidBlock: {
-            ...block,
-            reason: 'Genesis prevHash does not match the documented constant',
-          },
+        if (block.hash !== GENESIS_AUDIT_HASH) {
+          return {
+            valid: false,
+            height: block.height,
+            blocksChecked: index + 1,
+            firstInvalidBlock: {
+              ...block,
+              reason: 'Genesis hash does not match the documented constant',
+            },
+          }
         }
-      }
-
-      if (block.hash !== GENESIS_AUDIT_HASH) {
+      } else if (block.height === 1 && block.prevHash === GENESIS_AUDIT_HASH) {
+        // Existing writers begin at height 1 and link directly to the
+        // documented genesis hash; no separate height-0 row is required.
+        const expectedHash = computeAuditHash({
+          height: block.height,
+          prevHash: block.prevHash,
+          payloadHash: block.payloadHash,
+          blockType: block.blockType,
+          timestamp: expectedTimestamp,
+          payloadCount: block.payloadCount ?? undefined,
+        })
+        if (block.hash !== expectedHash) {
+          return {
+            valid: false,
+            height: block.height,
+            blocksChecked: index + 1,
+            firstInvalidBlock: {
+              ...block,
+              reason: `Hash mismatch: expected ${expectedHash} but received ${block.hash}`,
+            },
+          }
+        }
+      } else {
         return {
           valid: false,
           height: block.height,
           blocksChecked: index + 1,
           firstInvalidBlock: {
             ...block,
-            reason: 'Genesis hash does not match the documented constant',
+            reason: 'First audit block must be genesis height 0 or height 1 linked to the genesis hash',
           },
         }
       }

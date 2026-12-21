@@ -246,11 +246,35 @@ async function rotateWalletKeys(
     console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
     console.log('');
 
-    console.log('🔍 Counting custodial wallets on v1...');
-    metrics.totalWallets = await prisma.custodialWallet.count({ where: { keyVersion: 1 } });
+    console.log('🔍 Finding wallets encrypted with the old key...');
+    const oldKeyHash = crypto.createHash('sha256').update(oldKeyHex, 'hex').digest('hex');
+    const newKeyHash = crypto.createHash('sha256').update(newKeyHex, 'hex').digest('hex');
+    const oldKeyRecord = await prisma.walletEncryptionKey.findUnique({
+      where: { hash: oldKeyHash },
+    });
+    let newKeyRecord = await prisma.walletEncryptionKey.findUnique({
+      where: { hash: newKeyHash },
+    });
+    if (!newKeyRecord) {
+      newKeyRecord = await prisma.walletEncryptionKey.create({
+        data: {
+          keyLabel: `rotation-${newKeyHash.slice(0, 12)}`,
+          hash: newKeyHash,
+          status: 'ACTIVE',
+        },
+      });
+    }
+
+    // Provenance is authoritative for v2 rows. Keep the v1/null-provenance
+    // fallback so older rows can still be migrated using the supplied old key.
+    const legacyRows = { encryptionKeyId: null, keyVersion: 1 };
+    const rotationWhere = oldKeyRecord
+      ? { OR: [{ encryptionKeyId: oldKeyRecord.id }, legacyRows] }
+      : legacyRows;
+    metrics.totalWallets = await prisma.custodialWallet.count({ where: rotationWhere });
 
     if (metrics.totalWallets === 0) {
-      console.log('✅ No v1 wallets to rotate.');
+      console.log('✅ No wallets encrypted with the old key need rotation.');
       return finalizeMetrics(metrics);
     }
 
@@ -271,9 +295,11 @@ async function rotateWalletKeys(
       // eslint-disable-next-line no-constant-condition
       while (true) {
         const batch = await prisma.custodialWallet.findMany({
-          where: { keyVersion: 1 },
+          where: {
+            ...rotationWhere,
+            ...(cursor ? { id: { gt: cursor } } : {}),
+          },
           take: BATCH_SIZE,
-          ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
           orderBy: { id: 'asc' },
         });
 
@@ -301,6 +327,7 @@ async function rotateWalletKeys(
                   iv,
                   authTag,
                   keyVersion: 2,
+                  encryptionKeyId: newKeyRecord.id,
                   updatedAt: new Date(),
                 },
               });
