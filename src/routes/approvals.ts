@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express'
 import { z } from 'zod'
 import { paginationSchema } from '../utils/pagination'
 import { requireAuth } from '../middleware/authenticate'
+import { requireSessionAuth } from '../middleware/apiKeyAuth'
 import { validate } from '../middleware/validate'
 import { idempotent } from '../middleware/idempotency'
 import { sendError, sendNotFound, AppError } from '../utils/errors'
@@ -45,6 +46,7 @@ function handleServiceError(res: Response, err: unknown, action: string) {
 router.get(
   '/',
   requireAuth,
+  requireSessionAuth,
   validate({ query: approvalListQuerySchema }),
   async (req: Request, res: Response) => {
     try {
@@ -66,25 +68,31 @@ router.get(
 )
 
 // ── GET /:id — full request + decisions ─────────────────────────────────────
-router.get('/:id', requireAuth, async (req: Request, res: Response) => {
-  try {
-    const request = await getVisibleRequestDetail(
-      req.params.id,
-      req.auth!.userId
-    )
-    if (!request) {
-      return sendNotFound(res, 'Approval request')
+router.get(
+  '/:id',
+  requireAuth,
+  requireSessionAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const request = await getVisibleRequestDetail(
+        req.params.id,
+        req.auth!.userId
+      )
+      if (!request) {
+        return sendNotFound(res, 'Approval request')
+      }
+      res.json({ request })
+    } catch (err) {
+      handleServiceError(res, err, 'Get')
     }
-    res.json({ request })
-  } catch (err) {
-    handleServiceError(res, err, 'Get')
   }
-})
+)
 
 // ── POST /:id/approve ────────────────────────────────────────────────────────
 router.post(
   '/:id/approve',
   requireAuth,
+  requireSessionAuth,
   validate({ body: approveSchema, errorMessage: 'Validation error' }),
   idempotent({ required: false, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
@@ -106,6 +114,7 @@ router.post(
 router.post(
   '/:id/reject',
   requireAuth,
+  requireSessionAuth,
   validate({ body: rejectSchema, errorMessage: 'Validation error' }),
   idempotent({ required: false, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
@@ -127,6 +136,7 @@ router.post(
 router.post(
   '/:id/cancel',
   requireAuth,
+  requireSessionAuth,
   idempotent({ required: false, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {

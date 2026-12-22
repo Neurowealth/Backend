@@ -446,6 +446,30 @@ export async function getBreakerStatusForUser(
   return { global, affectingYou }
 }
 
+/**
+ * Returns protocol names whose PROTOCOL-scoped circuit breaker is currently
+ * OPEN or HALF_OPEN, matching the `blockedTargetProtocols` shape built by
+ * `evaluateBreakerTick` for `loop.ts`.
+ */
+export async function getOpenProtocolBreakers(): Promise<string[]> {
+  const rows = await db.agentCircuitBreaker.findMany({
+    where: {
+      scope: 'PROTOCOL',
+    },
+  })
+
+  const blocked = new Set<string>()
+  for (const r of rows) {
+    if (r.scope !== 'PROTOCOL' || !r.scopeKey) continue
+    const state = normalizeState(r.state)
+    if (state === 'OPEN' || state === 'HALF_OPEN') {
+      blocked.add(r.scopeKey)
+    }
+  }
+
+  return Array.from(blocked)
+}
+
 // ── Alerts + user events ───────────────────────────────────────────────────────
 
 function safeAlert(

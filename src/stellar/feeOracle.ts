@@ -307,7 +307,9 @@ export async function startFeeOracle(): Promise<void> {
       feeOracleLedgerCapacityUsage.set(cached.ledgerCapacityUsage)
       feeOracleCongestionLevel.set(LEVEL_NUM[cached.congestionLevel]!)
     }
-  } catch {}
+  } catch (err) {
+    logger.debug('Failed to load cached fee oracle snapshot on startup', { err })
+  }
 
   await pollOnce()
   pollHandle = setInterval(() => {

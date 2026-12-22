@@ -2817,7 +2817,9 @@ router.get(
               : 0
             availableXlm = bal - liab
           }
-        } catch {}
+        } catch (err) {
+          logger.debug('Failed to fetch sponsor account for reserve dashboard', { err })
+        }
         perSponsor.push({
           sponsorAccount,
           activeCount: info.count,
@@ -3994,11 +3996,11 @@ import {
 /**
  * GET /api/admin/referrals/review
  * List referral conversions flagged for manual review.
- * Required scope: read
+ * Required scope: referrals:read
  */
 router.get(
   '/referrals/review',
-  requireAdminScope('read'),
+  requireAdminScope('referrals:read'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
@@ -4029,11 +4031,11 @@ router.get(
 /**
  * POST /api/admin/referrals/review/:id/approve
  * Approve a referral conversion after manual review.
- * Required scope: write
+ * Required scope: referrals:write
  */
 router.post(
   '/referrals/review/:id/approve',
-  requireAdminScope('write'),
+  requireAdminScope('referrals:write'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
@@ -4072,13 +4074,13 @@ router.post(
 /**
  * POST /api/admin/referrals/review/:id/reject
  * Reject a referral conversion after manual review.
- * Required scope: write
+ * Required scope: referrals:write
  *
  * Body: { rejectionReason: string }
  */
 router.post(
   '/referrals/review/:id/reject',
-  requireAdminScope('write'),
+  requireAdminScope('referrals:write'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {

@@ -4,6 +4,7 @@ import { rateLimiter, buildRateLimiter } from '../../src/middleware/rateLimiter'
 
 jest.mock('../../src/utils/metrics', () => ({
   recordRateLimitHit: jest.fn(),
+  recordRateLimitRequest: jest.fn(),
   updateRateLimitViolations: jest.fn(),
 }))
 

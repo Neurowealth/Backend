@@ -37,6 +37,28 @@ Operators can inspect background job health and queue backlogs in real time via:
 
 ## 2. Job Failure & Retry Triage Workflow
 
+### Retry and backoff policy
+
+Scheduled jobs use `scheduleResilientJob` (`src/jobs/resilientScheduler.ts`).
+Each scheduled tick makes at most **3 total attempts**: the initial run and up
+to 2 automatic retries. The first attempt starts immediately; after failures,
+full-jitter exponential backoff chooses a delay uniformly from:
+
+| Failed attempt | Retry delay |
+|---|---:|
+| 1 | 0–1 second |
+| 2 | 0–2 seconds |
+
+These are ceilings, not fixed waits. The delay is capped at 30 seconds if the
+retry policy is configured for additional attempts. A successful retry ends
+the current tick and records the run as successful. Once all 3 attempts fail,
+the scheduler logs `exhausted retries`, marks `job_completion_status` as `0`,
+and waits for the next scheduled interval rather than tight-looping. Check the
+error logs and the `job_retry_total`, `job_failure_total`, and
+`job_completion_status` metrics when diagnosing a failure. See
+[`job-observability.md`](job-observability.md) for dashboard queries and
+job-specific recovery behavior.
+
 ### Step 1: Identify Failing Jobs
 
 Query `/api/v1/admin/jobs/dashboard` (legacy alias: `/api/admin/jobs/dashboard`; scope `metrics:read`) or filter logs by `[JobScheduler]`.
@@ -58,7 +80,9 @@ If `job_completion_status == 0` for any job:
 
 ### Step 3: Manual Execution & Recovery
 
-Once the root cause is resolved, force an immediate retry run of the job or wait for the next scheduled tick. Scheduled jobs automatically resume on the next tick or process restart.
+Once the root cause is resolved, the job runs again at its next scheduled
+interval. If an immediate run is required, restart the service using the
+deployment procedure; scheduled jobs run once on process start.
 
 ---
 

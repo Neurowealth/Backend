@@ -6,36 +6,38 @@ import {
   isSupportedAudioType,
 } from './transcription/types'
 
-/**
- * Download an inbound WhatsApp media attachment from Twilio (#288).
- *
- * Twilio media URLs are protected by HTTP basic auth using the account SID and
- * auth token. We fetch the bytes into memory only — the buffer is handed to the
- * transcription provider and then discarded; nothing is written to disk (see
- * docs/WHATSAPP_VOICE.md).
- *
- * Twilio often 302-redirects the MediaUrl to a signed CDN URL; global fetch
- * follows redirects by default, and the CDN response carries the real
- * Content-Type, which we trust over the webhook's MediaContentType field.
- */
-
 export interface DownloadedMedia {
   buffer: Buffer
   contentType: string
 }
 
-/** Max audio we will pull into memory. WhatsApp voice notes are far smaller. */
-const MAX_MEDIA_BYTES = 16 * 1024 * 1024 // 16 MB
+const MAX_MEDIA_BYTES = 16 * 1024 * 1024
 
 export async function downloadTwilioMedia(
   mediaUrl: string,
   declaredContentType: string
 ): Promise<DownloadedMedia> {
-  // Reject clearly-unsupported formats before spending a network round-trip.
-  // The authoritative check happens again on the downloaded Content-Type.
   if (declaredContentType && !isSupportedAudioType(declaredContentType)) {
     throw new UnsupportedAudioError(
       `Unsupported audio content type: ${declaredContentType}`
+    )
+  }
+
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(mediaUrl)
+  } catch {
+    throw new UnsupportedAudioError('Invalid Twilio media URL')
+  }
+
+  if (
+    parsedUrl.protocol !== 'https:' ||
+    parsedUrl.hostname !== 'api.twilio.com' ||
+    parsedUrl.username ||
+    parsedUrl.password
+  ) {
+    throw new UnsupportedAudioError(
+      'Media URL must use the trusted https://api.twilio.com host'
     )
   }
 
@@ -48,51 +50,112 @@ export async function downloadTwilioMedia(
   }
 
   const auth = Buffer.from(`${sid}:${token}`).toString('base64')
+  const controller = new AbortController()
+  const timeoutMs = config.httpClient.timeoutMs
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
 
-  let response: Response
   try {
-    const controller = new AbortController()
-    const timer = setTimeout(
-      () => controller.abort(),
-      config.httpClient.timeoutMs
-    )
-    try {
-      response = await fetch(mediaUrl, {
-        headers: { Authorization: `Basic ${auth}` },
-        signal: controller.signal,
-      })
-    } finally {
-      clearTimeout(timer)
+    let response = await fetch(mediaUrl, {
+      headers: { Authorization: `Basic ${auth}` },
+      signal: controller.signal,
+      redirect: 'manual',
+    })
+
+    // Twilio media endpoints may redirect to a signed CDN URL. Fetch that
+    // URL without account credentials; the signed URL is its own authorization.
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location')
+      if (!location) {
+        throw new TranscriptionUnavailableError(
+          'Twilio media redirect did not include a location'
+        )
+      }
+      const redirectUrl = new URL(location, mediaUrl)
+      if (redirectUrl.protocol !== 'https:') {
+        throw new UnsupportedAudioError(
+          'Twilio media redirect must use HTTPS'
+        )
+      }
+      response = await fetch(redirectUrl, { signal: controller.signal })
+    }
+
+    if (!response.ok) {
+      logger.warn(`[Media] Twilio media download HTTP ${response.status}`)
+      throw new TranscriptionUnavailableError(
+        `Media download error (HTTP ${response.status})`
+      )
+    }
+
+    const contentLength = response.headers.get('content-length')
+    if (contentLength && /^\d+$/.test(contentLength)) {
+      const declaredLength = Number(contentLength)
+      if (declaredLength > MAX_MEDIA_BYTES) {
+        controller.abort()
+        throw new UnsupportedAudioError(
+          `Audio is too large (${declaredLength} bytes)`
+        )
+      }
+    }
+
+    const resolvedType =
+      response.headers.get('content-type')?.split(';')[0]?.trim() ||
+      declaredContentType
+
+    if (!isSupportedAudioType(resolvedType)) {
+      throw new UnsupportedAudioError(
+        `Unsupported audio content type: ${resolvedType}`
+      )
+    }
+
+    if (!response.body) {
+      throw new TranscriptionUnavailableError(
+        'Media download returned an empty response body'
+      )
+    }
+
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+
+      totalBytes += value.byteLength
+      if (totalBytes > MAX_MEDIA_BYTES) {
+        controller.abort()
+        await reader.cancel().catch(() => undefined)
+        throw new UnsupportedAudioError(
+          `Audio is too large (${totalBytes} bytes)`
+        )
+      }
+      chunks.push(value)
+    }
+
+    return {
+      buffer: Buffer.concat(
+        chunks.map((chunk) => Buffer.from(chunk)),
+        totalBytes
+      ),
+      contentType: resolvedType,
     }
   } catch (err) {
+    if (
+      err instanceof UnsupportedAudioError ||
+      err instanceof TranscriptionUnavailableError
+    ) {
+      throw err
+    }
+    if (controller.signal.aborted) {
+      throw new TranscriptionUnavailableError(
+        `Media download timed out after ${timeoutMs}ms`
+      )
+    }
     throw new TranscriptionUnavailableError(
       `Media download failed: ${err instanceof Error ? err.message : String(err)}`
     )
+  } finally {
+    clearTimeout(timer)
   }
-
-  if (!response.ok) {
-    logger.warn(`[Media] Twilio media download HTTP ${response.status}`)
-    throw new TranscriptionUnavailableError(
-      `Media download error (HTTP ${response.status})`
-    )
-  }
-
-  const resolvedType =
-    response.headers.get('content-type')?.split(';')[0]?.trim() ||
-    declaredContentType
-
-  if (!isSupportedAudioType(resolvedType)) {
-    throw new UnsupportedAudioError(
-      `Unsupported audio content type: ${resolvedType}`
-    )
-  }
-
-  const arrayBuffer = await response.arrayBuffer()
-  if (arrayBuffer.byteLength > MAX_MEDIA_BYTES) {
-    throw new UnsupportedAudioError(
-      `Audio is too large (${arrayBuffer.byteLength} bytes)`
-    )
-  }
-
-  return { buffer: Buffer.from(arrayBuffer), contentType: resolvedType }
 }

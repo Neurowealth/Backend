@@ -1256,6 +1256,18 @@ export interface ReferralLeaderboardEntry {
 }
 
 /**
+ * Conversion states counted as "confirmed" on the leaderboard.
+ *
+ * ACTIVATED is a confirmed conversion awaiting payout; REWARDED is the same
+ * conversion after the payout sweep has paid it out. Both must count — once a
+ * conversion reaches REWARDED it stays in the referrer's total permanently.
+ */
+export const CONFIRMED_REFERRAL_STATUSES: ReferralStatus[] = [
+  ReferralStatus.ACTIVATED,
+  ReferralStatus.REWARDED,
+]
+
+/**
  * Referral leaderboard: top referrers by confirmed conversion count.
  * Returns users sorted by number of accepted referrals, paginated.
  *
@@ -1278,7 +1290,7 @@ export async function referralLeaderboard(
       _count: {
         select: {
           conversions: {
-            where: { status: 'ACTIVATED' },
+            where: { status: { in: CONFIRMED_REFERRAL_STATUSES } },
           },
         },
       },

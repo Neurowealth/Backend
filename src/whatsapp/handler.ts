@@ -1,4 +1,4 @@
-import { addCadence } from '../utils/cadence'
+import { addCadence, formatUtcDate } from '../utils/cadence'
 /**
  * WhatsApp message handler.
  *
@@ -281,7 +281,7 @@ async function executeIntent(
           '✅ *Recurring deposit created*',
           `Amount: *${amount} USDC*`,
           `Schedule: *${cadence}*`,
-          `First run: _${nextRunAt.toLocaleDateString()}_`,
+          `First run: _${formatUtcDate(nextRunAt)}_`,
           '_Your deposits will run automatically on schedule._',
         ].join('\n'),
       }

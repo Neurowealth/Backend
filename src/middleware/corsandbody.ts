@@ -23,6 +23,8 @@ import {
 import { logger } from '../utils/logger'
 import { recordRejectedRequest } from '../utils/metrics'
 
+type HttpErrorLike = Error & { type?: string; status?: number }
+
 // ── CORS ─────────────────────────────────────────────────────────────────────
 
 /**
@@ -283,7 +285,8 @@ export const urlencodedBodyParser = express.urlencoded({
 /**
  * Custom 413 handler — placed after the body parsers in the middleware chain.
  * Express emits a SyntaxError / PayloadTooLargeError for oversized bodies;
- * this converts those into a consistent JSON response.
+ * this converts those into a consistent JSON response. `err` is typed
+ * `unknown` rather than `any` (#981): narrowed below to `HttpErrorLike`.
  */
 export function payloadSizeErrorHandler(
   err: unknown,
@@ -291,12 +294,8 @@ export function payloadSizeErrorHandler(
   res: Response,
   next: NextFunction
 ): void {
-  if (
-    err &&
-    typeof err === 'object' &&
-    'type' in err &&
-    (err as { type?: unknown }).type === 'entity.too.large'
-  ) {
+  const httpErr = err as HttpErrorLike | null
+  if (httpErr?.type === 'entity.too.large') {
     recordRejectedRequest('oversized')
     res.status(413).json({
       success: false,
@@ -305,15 +304,18 @@ export function payloadSizeErrorHandler(
     })
     return
   }
-  next(err)
+  next(err as Error)
 }
 
 /**
  * Middleware to allow per-route override of body size limit.
- * Usage: app.post('/admin/bulk', allowBodySizeOverride('1mb'), handler)
+ * Usage: app.post('/admin/bulk', allowBodySizeOverride('1mb'), jsonBodyParserFor(req), handler)
+ *
+ * Note: the global json parser uses the default limit. Routes that need a larger
+ * limit should use this flag with a route-specific parser/middleware.
  */
 export function allowBodySizeOverride(limit: string) {
-  return (req: Request, _res: Response, next: NextFunction) => {
+  return (req: Request, _res: Response, next: NextFunction): void => {
     // Store the override limit on the request for the body parser to use
     req.bodySizeLimitOverride = limit
     next()

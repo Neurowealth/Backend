@@ -130,7 +130,7 @@ export async function readAfterSeq(params: {
   if (topics.length === 0) return []
 
   const rows = await db.userEvent.findMany({
-    where: { userId, seq: { gt: afterSeq }, topic: { in: topics } },
+    where: { userId, seq: { gt: BigInt(afterSeq) }, topic: { in: topics } },
     orderBy: { seq: 'asc' },
     take: limit,
     select: {
@@ -147,7 +147,10 @@ export async function readAfterSeq(params: {
     topic: row.topic as UserEventTopic,
     type: row.type as UserEventType,
     payload: (row.payload ?? {}) as Record<string, unknown>,
-    emittedAt: row.createdAt.toISOString(),
+    emittedAt:
+      row.createdAt instanceof Date
+        ? row.createdAt.toISOString()
+        : new Date().toISOString(),
   }))
 }
 
