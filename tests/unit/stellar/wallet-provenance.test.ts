@@ -115,6 +115,32 @@ describe('getKeypairForUser — deterministic (encryptionKeyId set)', () => {
     expect(mockWalletUpdate).not.toHaveBeenCalled()
   })
 
+  it('refuses to decrypt a wallet whose registry key is marked COMPROMISED', async () => {
+    const { encrypted, iv, authTag } = encryptWithKey(
+      realUser.secret(),
+      ACTIVE_KEY
+    )
+    mockWalletFindUnique.mockResolvedValue({
+      id: 'wallet-compromised',
+      userId: 'user-compromised',
+      publicKey: realUser.publicKey(),
+      encryptedSecret: encrypted,
+      iv,
+      authTag,
+      keyVersion: 2,
+      encryptionKeyId: 'compromised-key',
+    })
+    mockKeyFindUnique.mockResolvedValue({
+      id: 'compromised-key',
+      hash: hashHex(ACTIVE_KEY),
+      status: 'COMPROMISED',
+    })
+
+    await expect(getKeypairForUser('user-compromised')).rejects.toThrow(
+      'marked COMPROMISED'
+    )
+  })
+
   it('decrypts with the fallback env key when the recorded key matches it instead of the active key', async () => {
     process.env.WALLET_ENCRYPTION_KEY_OLD = OLD_KEY
     const { encrypted, iv, authTag } = encryptWithKey(

@@ -242,10 +242,40 @@ export async function shouldSendNotification(
   return true
 }
 
-export function generateUnsubscribeToken(userId: string): string {
+/**
+ * Build the canonical payload covered by an unsubscribe token.
+ *
+ * New tokens always bind the channel and (optional) category so a token minted
+ * for one notification type can never be replayed against another. The
+ * legacy userId:timestamp form is retained only for callers that pass no
+ * channel at all; `processUnsubscribe` always supplies a channel, so it can
+ * never accept a legacy token.
+ */
+function unsubscribeTokenPayload(
+  userId: string,
+  timestamp: string | number,
+  channel?: NotificationChannel,
+  category?: NotificationCategory
+): string {
+  if (channel === undefined) {
+    return `${userId}:${timestamp}`
+  }
+  return JSON.stringify([
+    userId,
+    channel,
+    category === undefined ? null : category,
+    String(timestamp),
+  ])
+}
+
+export function generateUnsubscribeToken(
+  userId: string,
+  channel?: NotificationChannel,
+  category?: NotificationCategory
+): string {
   const secret = getUnsubscribeSecret()
   const timestamp = Date.now()
-  const payload = `${userId}:${timestamp}`
+  const payload = unsubscribeTokenPayload(userId, timestamp, channel, category)
   const signature = createHmac('sha256', secret)
     .update(payload)
     .digest('base64url')
@@ -253,17 +283,33 @@ export function generateUnsubscribeToken(userId: string): string {
 }
 
 /**
- * Verify unsubscribe token
+ * Verify unsubscribe token, binding it to the exact user, channel, and
+ * category it was minted for. Omitting `category` only matches a token that
+ * was itself minted without a category (explicit channel-wide unsubscribe) —
+ * it never widens a category-scoped token.
  */
-export function verifyUnsubscribeToken(token: string, userId: string): boolean {
+export function verifyUnsubscribeToken(
+  token: string,
+  userId: string,
+  channel?: NotificationChannel,
+  category?: NotificationCategory
+): boolean {
   try {
-    const [timestamp, signature] = token.split('.')
+    const parts = token.split('.')
+    if (parts.length !== 2) return false
+    const [timestamp, signature] = parts
     if (!timestamp || !signature || !/^\d+$/.test(timestamp)) {
       return false
     }
 
+    const payload = unsubscribeTokenPayload(
+      userId,
+      timestamp,
+      channel,
+      category
+    )
     const expectedSignature = createHmac('sha256', getUnsubscribeSecret())
-      .update(`${userId}:${timestamp}`)
+      .update(payload)
       .digest()
     const providedSignature = Buffer.from(signature, 'base64url')
     if (
@@ -307,8 +353,16 @@ export async function processUnsubscribe(
 ): Promise<UnsubscribeConfirmation> {
   const correlationId = generateCorrelationId()
   return runWithCorrelationIdAsync(correlationId, async () => {
-    // Verify token
-    if (!verifyUnsubscribeToken(request.token, request.userId)) {
+    // Verify token is bound to this exact user/channel/category. A
+    // category-scoped token cannot be widened by omitting `category`.
+    if (
+      !verifyUnsubscribeToken(
+        request.token,
+        request.userId,
+        request.channel,
+        request.category
+      )
+    ) {
       throw new Error('Invalid or expired unsubscribe token')
     }
 
@@ -325,17 +379,23 @@ export async function processUnsubscribe(
 
     // Disable preferences
     for (const category of categories) {
+      const existing = await getUserPreference(
+        request.userId,
+        request.channel,
+        category
+      )
+
       await setPreference(request.userId, request.channel, category, false, {
         updatedBy: 'user',
       })
 
-      // Log unsubscribe action
+      // Log unsubscribe action with the preference's real prior state.
       await logPreferenceChange({
         userId: request.userId,
         action: 'unsubscribed',
         channel: request.channel,
         category,
-        previousValue: true, // Assume it was enabled
+        previousValue: existing?.enabled ?? false,
         newValue: false,
         changedBy: 'user',
         metadata: {

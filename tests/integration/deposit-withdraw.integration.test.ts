@@ -55,6 +55,7 @@ jest.mock('../../src/utils/metrics', () => ({
   recordHttpRequest: jest.fn(),
   recordRequestTimeout: jest.fn(),
   recordRejectedRequest: jest.fn(),
+  recordRateLimitRequest: jest.fn(),
   // #325 — the outbox dispatcher records these on every submit attempt.
   recordOutboxOp: jest.fn(),
   updateOutboxQueueDepth: jest.fn(),

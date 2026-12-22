@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express'
 import { z } from 'zod'
 import { paginationSchema } from '../utils/pagination'
 import { requireAuth } from '../middleware/authenticate'
+import { requireSessionAuth } from '../middleware/apiKeyAuth'
 import { validate } from '../middleware/validate'
 import { idempotent } from '../middleware/idempotency'
 import { sendError, sendNotFound, AppError } from '../utils/errors'
@@ -63,6 +64,7 @@ function handleServiceError(res: Response, err: unknown, action: string) {
 router.get(
   '/',
   requireAuth,
+  requireSessionAuth,
   validate({ query: approvalListQuerySchema }),
   async (req: Request, res: Response) => {
     try {
@@ -87,6 +89,7 @@ router.get(
 router.get(
   '/:id',
   requireAuth,
+  requireSessionAuth,
   validate({ params: approvalIdParamSchema, errorMessage: 'Validation error' }),
   async (req: Request, res: Response) => {
     try {
@@ -108,6 +111,7 @@ router.get(
 router.post(
   '/:id/approve',
   requireAuth,
+  requireSessionAuth,
   idempotent({ required: false, ttlSeconds: 86400 }),
   validate({
     params: approvalIdParamSchema,
@@ -133,6 +137,7 @@ router.post(
 router.post(
   '/:id/reject',
   requireAuth,
+  requireSessionAuth,
   idempotent({ required: false, ttlSeconds: 86400 }),
   validate({
     params: approvalIdParamSchema,
@@ -158,6 +163,7 @@ router.post(
 router.post(
   '/:id/cancel',
   requireAuth,
+  requireSessionAuth,
   idempotent({ required: false, ttlSeconds: 86400 }),
   validate({ params: approvalIdParamSchema, errorMessage: 'Validation error' }),
   async (req: Request, res: Response) => {

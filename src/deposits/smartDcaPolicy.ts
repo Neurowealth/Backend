@@ -152,8 +152,11 @@ export function computeVolatilityRegime(input: RegimeInput): VolatilityRegime {
 
   if (recentValues.length === 0) return 'NORMAL'
 
+  // `recentValues` is a chronological trailing window: percentiles come from
+  // the sorted copy, but the "latest" observation is the last element of the
+  // original array (not its maximum).
   const sorted = [...recentValues].sort((a, b) => a - b)
-  const latest = sorted[sorted.length - 1]!
+  const latest = recentValues[recentValues.length - 1]!
 
   // Compute percentiles from the trailing window if not provided
   const p25 =
@@ -354,6 +357,19 @@ export function computeContribution(
     const extraAmount = baselineAmount * accumulated
     appliedAmount += extraAmount
     reasoning += ` | +${accumulated} accumulated run(s) (${extraAmount.toFixed(2)} added)`
+  }
+
+  // 4b. Re-apply the documented ceiling after drawdown doubling and
+  // accumulated-run catch-up, both of which can push appliedAmount above
+  // the promised bound (#889). Ceiling-only (not floor): a paused run's
+  // intentional 0 must never be pulled *up* toward the floor, but if
+  // accumulation re-inflates it past the ceiling, the ceiling still
+  // applies — the acceptance criterion is "never exceeds the ceiling",
+  // full stop, not "unless it was paused first".
+  const ceiling = baselineAmount * DEFAULT_CEILING_FRACTION
+  if (appliedAmount > ceiling) {
+    reasoning += ` | Clamped from ${appliedAmount.toFixed(2)} to ceiling ${ceiling.toFixed(2)} (${DEFAULT_CEILING_FRACTION}x baseline)`
+    appliedAmount = ceiling
   }
 
   // 5. Allocation legs

@@ -44,8 +44,15 @@ import {
   YieldProtocol,
   DecisionTrace,
   RankedCandidate,
+  ExposureContext,
 } from './types'
 import { EffectiveStrategyConfig } from './effectiveStrategy'
+import {
+  buildExposureSnapshot,
+  resolveExposureCap,
+  planCappedRebalance,
+  sumCaps,
+} from './exposureCaps'
 import {
   MaxYieldStrategy,
   TargetAllocationStrategy,
@@ -178,10 +185,14 @@ function buildSimulationParams(args: {
   thresholds: RebalanceThresholds
   riskScores?: Record<string, number>
   goal?: StrategyParams['goal']
+  exposure?: ExposureContext
   userId: string
 }): StrategyParams {
-  const prefs: UserStrategyPreferences[] = args.effectiveConfig
-    .targetAllocations
+  const hasPrefs =
+    Boolean(args.effectiveConfig.targetAllocations) ||
+    Boolean(args.effectiveConfig.exposureCaps) ||
+    args.effectiveConfig.defaultMaxFraction !== undefined
+  const prefs: UserStrategyPreferences[] = hasPrefs
     ? [
         {
           userId: args.userId,
@@ -206,7 +217,7 @@ function buildSimulationParams(args: {
         ? args.riskScores
         : undefined,
     goal: args.goal,
-    exposure: undefined,
+    exposure: args.exposure,
   }
 }
 
@@ -273,6 +284,64 @@ export async function simulateImmediate(
   const rate = input.availableProtocols.find((p) => p.name === currentProtocol)
   const currentApy = rate?.apy ?? 0
 
+  const hasExposureCaps =
+    Boolean(input.effectiveConfig.exposureCaps) ||
+    typeof input.effectiveConfig.defaultMaxFraction === 'number'
+
+  let exposureState: {
+    exposure: ExposureContext
+    snapshot: ReturnType<typeof buildExposureSnapshot>
+    caps: ReturnType<typeof resolveExposureCap>
+  } | null = null
+
+  if (hasExposureCaps) {
+    const absolute: Record<string, number> = {}
+    for (const [proto, val] of byProtocol.entries()) {
+      absolute[proto] = Number(val.toString())
+    }
+    const snapshot = buildExposureSnapshot(absolute)
+    const allProtocols = Array.from(
+      new Set([
+        ...Object.keys(absolute),
+        ...input.availableProtocols.map((p) => p.name),
+        ...Object.keys(input.effectiveConfig.exposureCaps ?? {}),
+      ])
+    )
+    const overrideConfig = input.effectiveConfig.exposureCaps
+      ? {
+          perProtocol: input.effectiveConfig.exposureCaps,
+          defaultMaxFraction: input.effectiveConfig.defaultMaxFraction,
+        }
+      : { defaultMaxFraction: input.effectiveConfig.defaultMaxFraction }
+
+    const caps = resolveExposureCap(allProtocols, 5, overrideConfig)
+    const heldProtocols = Object.keys(absolute)
+    const overCap = heldProtocols.filter(
+      (p) => (snapshot.fractions[p] ?? 0) > caps[p].maxFraction + 1e-12
+    )
+    const capSum = sumCaps(allProtocols, snapshot, caps)
+
+    exposureState = {
+      exposure: {
+        fractions: snapshot.fractions,
+        caps: Object.fromEntries(
+          Object.entries(caps).map(([p, c]) => [
+            p,
+            {
+              maxFraction: c.maxFraction,
+              maxAbsolute: c.maxAbsolute,
+              source: c.source,
+            },
+          ])
+        ),
+        overCap,
+        unplaceable: capSum < 1 - 1e-9,
+      },
+      snapshot,
+      caps,
+    }
+  }
+
   const params = buildSimulationParams({
     currentProtocol,
     totalAmount: amountToWeiLike(byProtocol.get(currentProtocol)!),
@@ -282,6 +351,7 @@ export async function simulateImmediate(
     thresholds,
     riskScores: input.riskScores,
     goal: input.goal,
+    exposure: exposureState?.exposure,
     userId: '',
   })
 
@@ -297,6 +367,50 @@ export async function simulateImmediate(
       action: decision.blockedReason ? 'blocked' : 'hold',
       targetProtocol: null,
       moves: [],
+      trace,
+      reasoning: decision.reasoning,
+    }
+  }
+
+  if (exposureState) {
+    const others = input.availableProtocols
+      .filter(
+        (p) =>
+          p.isAvailable &&
+          p.name !== decision.targetProtocol &&
+          p.name !== currentProtocol &&
+          (input.effectiveConfig.riskCeiling === undefined ||
+            (input.riskScores?.[p.name] ?? 0) >=
+              input.effectiveConfig.riskCeiling)
+      )
+      .sort((a, b) => b.apy - a.apy)
+      .map((p) => p.name)
+    const preferredOrder = [decision.targetProtocol, ...others, currentProtocol]
+    const plan = planCappedRebalance(
+      preferredOrder,
+      1,
+      exposureState.snapshot,
+      exposureState.caps,
+      Number(exposureState.snapshot.totalValue)
+    )
+    const moves = plan.allocations
+      .filter((a) => a.fraction > 0 && a.protocol !== currentProtocol)
+      .map((a) => ({ toProtocol: a.protocol, fraction: a.fraction }))
+
+    if (moves.length === 0) {
+      return {
+        action: 'hold',
+        targetProtocol: null,
+        moves: [],
+        trace,
+        reasoning: `${decision.reasoning} — held because exposure caps leave no headroom`,
+      }
+    }
+
+    return {
+      action: 'rebalance',
+      targetProtocol: moves[0].toProtocol,
+      moves,
       trace,
       reasoning: decision.reasoning,
     }
@@ -639,6 +753,16 @@ export function buildSimulationToken(
           .join(',')
       : null,
     riskCeiling: config.riskCeiling ?? null,
+    exposureCaps: config.exposureCaps
+      ? Object.keys(config.exposureCaps)
+          .sort()
+          .map((k) => {
+            const c = config.exposureCaps![k]
+            return `${k}=${c.maxFraction ?? ''}/${c.maxAbsolute ?? ''}`
+          })
+          .join(',')
+      : null,
+    defaultMaxFraction: config.defaultMaxFraction ?? null,
     historyWindowDays,
     asOf: asOfIso,
   })

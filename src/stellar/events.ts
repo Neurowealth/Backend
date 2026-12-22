@@ -2,7 +2,7 @@ import { rpc, scValToNative, xdr } from '@stellar/stellar-sdk'
 import { TransactionType, TransactionStatus, Network } from '@prisma/client'
 import db from '../db'
 import { Decimal } from '@prisma/client/runtime/library'
-import { getRpcServer } from './client'
+import { getResilientClient } from './client'
 import {
   ContractEvent,
   DepositEvent,
@@ -623,6 +623,13 @@ export async function handleEvent(
   })
 }
 
+type RpcEventPage = Awaited<ReturnType<rpc.Server['getEvents']>>
+type RpcEventRecord = RpcEventPage['events'][number]
+
+const CONTRACT_FILTERS: Array<{ type: 'contract'; contractIds: string[] }> = [
+  { type: 'contract', contractIds: [VAULT_CONTRACT_ID] },
+]
+
 /**
  * Process a batch of events in a single transaction (Issue #55)
  *
@@ -632,27 +639,91 @@ export async function handleEvent(
  * (#820) — the cursor must only move past a batch this reports as fully
  * successful.
  */
-export async function processEventBatch(
+async function fetchAllEventPages(
+  startLedger: number,
+  finalLedger: number
+): Promise<{ pages: RpcEventPage[]; complete: boolean }> {
+  const client = getResilientClient()
+  const pages: RpcEventPage[] = []
+  const seenCursors = new Set<string>()
+  let cursor: string | undefined
+  // A broken endpoint echoing the same cursor forever must not hang the poll.
+  const MAX_PAGES = 1000
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
+    const page = await client.execute(
+      (server) =>
+        cursor
+          ? server.getEvents({ cursor, filters: CONTRACT_FILTERS })
+          : server.getEvents({ startLedger, filters: CONTRACT_FILTERS }),
+      'events.getEvents'
+    )
+    pages.push(page)
+
+    const inRange = page.events.filter((event) => event.ledger <= finalLedger)
+    if (page.events.length === 0 || inRange.length < page.events.length) {
+      return { pages, complete: true }
+    }
+
+    const nextCursor = page.cursor
+    if (!nextCursor) return { pages, complete: true }
+    if (nextCursor === cursor || seenCursors.has(nextCursor)) {
+      // Same page again: there may be more events we can no longer reach.
+      return { pages, complete: false }
+    }
+    seenCursors.add(nextCursor)
+    cursor = nextCursor
+  }
+  return { pages, complete: false }
+}
+
+function toContractEvents(
+  events: RpcEventRecord[],
+  maxLedger: number
+): ContractEvent[] {
+  const result: ContractEvent[] = []
+  for (const event of events) {
+    if (event.ledger > maxLedger) continue
+    const topics = event.topic
+    const eventType = topics.length > 0 ? scValToNative(topics[0]) : null
+
+    if (['deposit', 'withdraw', 'rebalance'].includes(eventType as string)) {
+      result.push({
+        type: eventType as 'deposit' | 'withdraw' | 'rebalance',
+        ledger: event.ledger,
+        txHash: event.txHash,
+        contractId:
+          typeof event.contractId === 'string'
+            ? event.contractId
+            : VAULT_CONTRACT_ID,
+        topics,
+        value: event.value,
+      })
+    }
+  }
+  return result
+}
+
+/** Ascending-ledger batches: a ledger is only "done" once all its events are. */
+function groupEventsByLedger(
   events: ContractEvent[]
 ): Promise<{ success: boolean; failedCount: number }> {
   const start = Date.now()
   let processedCount = 0
 
+  const start = Date.now()
   logger.info(
     `[Batch Processing] Attempting to process ${events.length} events`
   )
 
   try {
-    // Multiple events processed in a single transaction
     await db.$transaction(async (tx) => {
       for (const event of events) {
         await handleEvent(event, tx)
-        processedCount++
       }
     })
-    const duration = Date.now() - start
     logger.info(
-      `[Batch Processing] Throughput: Successfully processed batch of ${processedCount} events in ${duration}ms`
+      `[Batch Processing] Throughput: Successfully processed batch of ${events.length} events in ${Date.now() - start}ms`
     )
     return { success: true, failedCount: 0 }
   } catch (batchError) {
@@ -668,12 +739,22 @@ export async function processEventBatch(
       } catch (individualError) {
         failedCount++
         logger.error(
-          `[Batch Fallback Error] Event processing completely failed for ${event.txHash}`
+          `[Batch Fallback Error] Event processing completely failed for ${event.txHash}`,
+          individualError
         )
       }
     }
     return { success: failedCount === 0, failedCount }
   }
+}
+
+/**
+ * Process a batch of events in a single transaction (Issue #55)
+ */
+export async function processEventBatch(
+  events: ContractEvent[]
+): Promise<void> {
+  await processEventBatchWithResult(events)
 }
 
 /**
@@ -692,8 +773,10 @@ async function loadLastProcessedLedger(): Promise<number> {
   }
 
   // First time - start from one before latest so we catch recent events
-  const server = getRpcServer()
-  const latestLedger = await server.getLatestLedger()
+  const latestLedger = await getResilientClient().execute(
+    (server) => server.getLatestLedger(),
+    'events.getLatestLedger'
+  )
   const startLedger = Math.max(0, latestLedger.sequence - 1)
   logger.info(`[Event Listener] First run, starting from ledger ${startLedger}`)
   return startLedger
@@ -776,6 +859,7 @@ async function fetchAllEventsInRange(
           eventIndex: parseEventIndex((event as { id?: unknown }).id),
         })
       }
+      safeLedger = ledger
     }
 
     const nextCursor = response.cursor
@@ -873,8 +957,11 @@ export async function backfillEvents(
   startLedger: number,
   endLedger?: number
 ): Promise<void> {
-  const server = getRpcServer()
-  const latestLedger = await server.getLatestLedger()
+  const client = getResilientClient()
+  const latestLedger = await client.execute(
+    (server) => server.getLatestLedger(),
+    'events.getLatestLedger'
+  )
   const finalLedger =
     endLedger && endLedger <= latestLedger.sequence
       ? endLedger
@@ -942,8 +1029,10 @@ export async function startEventListener(): Promise<void> {
 
   // Fault recovery: Check if we are lagging significantly behind latest ledger
   try {
-    const server = getRpcServer()
-    const latestLedger = await server.getLatestLedger()
+    const latestLedger = await getResilientClient().execute(
+      (server) => server.getLatestLedger(),
+      'events.getLatestLedger'
+    )
     if (latestLedger.sequence > lastProcessedLedger + 1) {
       logger.info(
         `[Fault Recovery] Downtime detected. Backfilling missed events from ${lastProcessedLedger + 1} to ${latestLedger.sequence}`

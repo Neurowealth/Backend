@@ -215,6 +215,11 @@ async function resolveKeyMaterialForRegistryId(
     where: { id: encryptionKeyId },
   })
   if (!record) return undefined
+  if (record.status === 'COMPROMISED') {
+    throw new Error(
+      `[Wallet] Refusing to decrypt wallet: encryption key registry id ${encryptionKeyId} is marked COMPROMISED`
+    )
+  }
 
   const candidates = [getEncryptionKey(), getFallbackEncryptionKey()].filter(
     (k): k is string => Boolean(k)

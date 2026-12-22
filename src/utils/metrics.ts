@@ -478,6 +478,18 @@ export const rateLimitHitsTotal = new client.Counter({
   registers: [register],
 })
 
+export const rateLimitRequestsTotal = new client.Counter({
+  name: 'rate_limit_requests_total',
+  help: 'Rate-limited requests by route group, limiter tier, principal type and outcome',
+  labelNames: [
+    'route_group',
+    'limiter_type',
+    'principal_type',
+    'outcome',
+  ] as const,
+  registers: [register],
+})
+
 export const authFailuresTotal = new client.Counter({
   name: 'auth_failures_total',
   help: 'Total number of authentication failures',
@@ -734,6 +746,20 @@ export function recordRateLimitHit(
     route_group: routeGroup,
     limiter_type: limiterType,
     principal_type: principalType,
+  })
+}
+
+export function recordRateLimitRequest(
+  routeGroup: string,
+  limiterType: string,
+  principalType: string,
+  outcome: 'allowed' | 'blocked'
+): void {
+  rateLimitRequestsTotal.inc({
+    route_group: routeGroup,
+    limiter_type: limiterType,
+    principal_type: principalType,
+    outcome,
   })
 }
 

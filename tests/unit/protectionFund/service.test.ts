@@ -159,6 +159,25 @@ describe('src/protectionFund/service', () => {
         })
       ).rejects.toThrow('not a covered event type')
     })
+
+    it('persists coverageTerms as a plain JSON-serializable snapshot', async () => {
+      mockCreate.mockResolvedValue({ id: 'event-1', status: 'PENDING_REVIEW' })
+
+      await declareCoverageEvent({
+        protocolName: 'Blend',
+        cause: 'EXPLOIT',
+        lossWindowStart: '2026-09-01T00:00:00Z',
+        lossWindowEnd: '2026-09-02T00:00:00Z',
+        totalPlatformExposure: 100000,
+        description: 'Exploit of Blend protocol',
+        declaredBy: 'admin-1',
+      })
+
+      const createArgs = mockCreate.mock.calls[0][0]
+      const persistedTerms = createArgs.data.coverageTerms
+      expect(() => JSON.parse(JSON.stringify(persistedTerms))).not.toThrow()
+      expect(persistedTerms).toEqual(getCoverageTerms())
+    })
   })
 
   describe('reviewCoverageEvent', () => {
@@ -205,7 +224,7 @@ describe('src/protectionFund/service', () => {
           protocolName: 'Blend',
           assetSymbol: 'USDC',
           currentValue: '5000',
-          createdAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000),
+          openedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000),
         },
       ])
       mockFindUnique.mockResolvedValue({
@@ -219,6 +238,28 @@ describe('src/protectionFund/service', () => {
       expect(coverage.totalPositions).toBe(1)
       expect(coverage.coveredProtocols).toContain('Blend')
       expect(coverage.exposure[0].eligibleForCoverage).toBe(true)
+    })
+
+    it('treats a just-opened position as not yet eligible for coverage', async () => {
+      mockFindMany.mockResolvedValue([
+        {
+          id: 'pos-2',
+          protocolName: 'Blend',
+          assetSymbol: 'USDC',
+          currentValue: '5000',
+          openedAt: new Date(),
+        },
+      ])
+      mockFindUnique.mockResolvedValue({
+        assetSymbol: 'USDC',
+        amount: '50000',
+        status: 'ACTIVE',
+      })
+
+      const coverage = await getMyCoverage('user-1')
+
+      expect(coverage.exposure[0].eligibleForCoverage).toBe(false)
+      expect(coverage.coveredProtocols).not.toContain('Blend')
     })
   })
 
