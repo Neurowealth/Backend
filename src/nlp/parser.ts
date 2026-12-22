@@ -459,6 +459,69 @@ export function parseWithRegex(message: string): Intent | null {
   }
 
   // -------------------------------------------------------------------------
+  // Create recurring deposit (must run before generic deposit/withdraw amount
+  // parsing so cadence tokens like "weekly"/"monthly" are not captured as
+  // currency codes — #871)
+  //
+  // Examples:
+  // "recurring deposit 50 weekly"
+  // "create recurring deposit 50 weekly"
+  // "set up recurring deposit 50 monthly"
+  // "automatic deposit 100 biweekly"
+  // "deposit 50 weekly"
+  // "deposit 50 every week"
+  // -------------------------------------------------------------------------
+
+  const recurringMatch = lowerMsg.match(
+    /^(?:(?:please\s+)?(?:create|set\s+up|start)\s+)?(?:a\s+)?(?:recurring|automatic|scheduled)\s+deposit\s+([\d.,]+)\s+(weekly|biweekly|bi-weekly|monthly)\s*[.!?]*$/i
+  )
+
+  if (recurringMatch) {
+    const reading = readAmount(recurringMatch[1])
+    const cadence = normalizeCadence(recurringMatch[2])
+
+    if (reading.status === 'unclear') {
+      return amountClarificationIntent('create_recurring_deposit', reading.text)
+    }
+
+    if (reading.status === 'ok' && cadence !== null) {
+      return {
+        action: 'create_recurring_deposit',
+        confidence: 1,
+        amount: reading.amount,
+        cadence,
+      }
+    }
+  }
+
+  const recurringDepositMatch = lowerMsg.match(
+    /^(?:(?:please\s+)?(?:set\s+up|start)\s+)?(?:recurring\s+)?deposit\s+([\d.,]+)\s+(weekly|biweekly|bi-weekly|monthly|every\s+week|every\s+two\s+weeks|every\s+month)\s*[.!?]*$/i
+  )
+
+  if (recurringDepositMatch) {
+    const reading = readAmount(recurringDepositMatch[1])
+    const cadenceText = recurringDepositMatch[2]
+      .replace(/^every\s+week$/i, 'weekly')
+      .replace(/^every\s+two\s+weeks$/i, 'biweekly')
+      .replace(/^every\s+month$/i, 'monthly')
+
+    const cadence = normalizeCadence(cadenceText)
+
+    if (reading.status === 'unclear') {
+      return amountClarificationIntent('create_recurring_deposit', reading.text)
+    }
+
+    if (reading.status === 'ok' && cadence !== null) {
+      return {
+        action: 'create_recurring_deposit',
+        confidence: 1,
+        amount: reading.amount,
+        cadence,
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Deposit / withdraw with amount
   // -------------------------------------------------------------------------
 
@@ -555,68 +618,6 @@ export function parseWithRegex(message: string): Intent | null {
     return {
       action: 'help',
       confidence: 1,
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Create recurring deposit
-  //
-  // Examples:
-  // "recurring deposit 50 weekly"
-  // "create recurring deposit 50 weekly"
-  // "set up recurring deposit 50 monthly"
-  // "automatic deposit 100 biweekly"
-  // -------------------------------------------------------------------------
-
-  const recurringMatch = lowerMsg.match(
-    /^(?:(?:please\s+)?(?:create|set\s+up|start)\s+)?(?:a\s+)?(?:recurring|automatic|scheduled)\s+deposit\s+([\d.,]+)\s+(weekly|biweekly|bi-weekly|monthly)\s*[.!?]*$/i
-  )
-
-  if (recurringMatch) {
-    const reading = readAmount(recurringMatch[1])
-    const cadence = normalizeCadence(recurringMatch[2])
-
-    if (reading.status === 'unclear') {
-      return amountClarificationIntent('create_recurring_deposit', reading.text)
-    }
-
-    if (reading.status === 'ok' && cadence !== null) {
-      return {
-        action: 'create_recurring_deposit',
-        confidence: 1,
-        amount: reading.amount,
-        cadence,
-      }
-    }
-  }
-
-  // Also support:
-  // "deposit 50 weekly"
-  // "deposit 50 every week"
-  const recurringDepositMatch = lowerMsg.match(
-    /^(?:(?:please\s+)?(?:set\s+up|start)\s+)?(?:recurring\s+)?deposit\s+([\d.,]+)\s+(weekly|biweekly|bi-weekly|monthly|every\s+week|every\s+two\s+weeks|every\s+month)\s*[.!?]*$/i
-  )
-
-  if (recurringDepositMatch) {
-    const reading = readAmount(recurringDepositMatch[1])
-    const cadenceText = recurringDepositMatch[2]
-      .replace(/^every\s+week$/i, 'weekly')
-      .replace(/^every\s+two\s+weeks$/i, 'biweekly')
-      .replace(/^every\s+month$/i, 'monthly')
-
-    const cadence = normalizeCadence(cadenceText)
-
-    if (reading.status === 'unclear') {
-      return amountClarificationIntent('create_recurring_deposit', reading.text)
-    }
-
-    if (reading.status === 'ok' && cadence !== null) {
-      return {
-        action: 'create_recurring_deposit',
-        confidence: 1,
-        amount: reading.amount,
-        cadence,
-      }
     }
   }
 
