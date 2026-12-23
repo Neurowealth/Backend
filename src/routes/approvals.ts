@@ -7,7 +7,11 @@ import { validate } from '../middleware/validate'
 import { idempotent } from '../middleware/idempotency'
 import { sendError, sendNotFound, AppError } from '../utils/errors'
 import { logger } from '../utils/logger'
-import { approveSchema, rejectSchema } from '../validators/approval-validators'
+import {
+  approvalIdParamSchema,
+  approveSchema,
+  rejectSchema,
+} from '../validators/approval-validators'
 import {
   decide,
   cancel,
@@ -32,9 +36,23 @@ const approvalListQuerySchema = paginationSchema.extend({
   sortOrder: z.enum(['asc', 'desc']).default('desc'),
 })
 
+function isPrismaInvalidIdError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const code = (err as { code?: unknown }).code
+  if (code === 'P2023') return true
+  const message = err instanceof Error ? err.message : ''
+  return (
+    message.includes('Error creating UUID') ||
+    message.includes('Inconsistent column data')
+  )
+}
+
 function handleServiceError(res: Response, err: unknown, action: string) {
   if (err instanceof AppError) {
     return sendError(res, err.statusCode, err.message)
+  }
+  if (isPrismaInvalidIdError(err)) {
+    return sendError(res, 400, 'Invalid ID format')
   }
   logger.error(`[Approvals] ${action} failed`, {
     error: err instanceof Error ? err.message : String(err),
@@ -72,6 +90,7 @@ router.get(
   '/:id',
   requireAuth,
   requireSessionAuth,
+  validate({ params: approvalIdParamSchema, errorMessage: 'Validation error' }),
   async (req: Request, res: Response) => {
     try {
       const request = await getVisibleRequestDetail(
@@ -93,7 +112,11 @@ router.post(
   '/:id/approve',
   requireAuth,
   requireSessionAuth,
-  validate({ body: approveSchema, errorMessage: 'Validation error' }),
+  validate({
+    params: approvalIdParamSchema,
+    body: approveSchema,
+    errorMessage: 'Validation error',
+  }),
   idempotent({ required: false, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
@@ -115,7 +138,11 @@ router.post(
   '/:id/reject',
   requireAuth,
   requireSessionAuth,
-  validate({ body: rejectSchema, errorMessage: 'Validation error' }),
+  validate({
+    params: approvalIdParamSchema,
+    body: rejectSchema,
+    errorMessage: 'Validation error',
+  }),
   idempotent({ required: false, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
@@ -138,6 +165,7 @@ router.post(
   requireAuth,
   requireSessionAuth,
   idempotent({ required: false, ttlSeconds: 86400 }),
+  validate({ params: approvalIdParamSchema, errorMessage: 'Validation error' }),
   async (req: Request, res: Response) => {
     try {
       const result = await cancel(req.params.id, req.auth!.userId)

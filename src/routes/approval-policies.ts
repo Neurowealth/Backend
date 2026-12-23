@@ -6,9 +6,21 @@ import { sendError, sendNotFound } from '../utils/errors'
 import { logger } from '../utils/logger'
 import db from '../db'
 import {
+  approvalIdParamSchema,
   createApprovalPolicySchema,
   updateApprovalPolicySchema,
 } from '../validators/approval-validators'
+
+function isPrismaInvalidIdError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const code = (err as { code?: unknown }).code
+  if (code === 'P2023') return true
+  const message = err instanceof Error ? err.message : ''
+  return (
+    message.includes('Error creating UUID') ||
+    message.includes('Inconsistent column data')
+  )
+}
 
 const router = Router()
 
@@ -51,15 +63,28 @@ router.get('/', requireAuth, requireSessionAuth, async (req: Request, res: Respo
 })
 
 // ── GET /:id ─────────────────────────────────────────────────────────────
-router.get('/:id', requireAuth, requireSessionAuth, async (req: Request, res: Response) => {
-  const policy = await db.approvalPolicy.findUnique({
-    where: { id: req.params.id },
-  })
-  if (!policy || policy.principalUserId !== req.auth!.userId) {
-    return sendNotFound(res, 'Approval policy')
+router.get(
+  '/:id',
+  requireAuth,
+  requireSessionAuth,
+  validate({ params: approvalIdParamSchema, errorMessage: 'Validation error' }),
+  async (req: Request, res: Response) => {
+    try {
+      const policy = await db.approvalPolicy.findUnique({
+        where: { id: req.params.id },
+      })
+      if (!policy || policy.principalUserId !== req.auth!.userId) {
+        return sendNotFound(res, 'Approval policy')
+      }
+      res.json({ policy })
+    } catch (err) {
+      if (isPrismaInvalidIdError(err)) {
+        return sendError(res, 400, 'Invalid ID format')
+      }
+      throw err
+    }
   }
-  res.json({ policy })
-})
+)
 
 // ── POST / — create a policy ────────────────────────────────────────────────
 router.post(
@@ -117,47 +142,55 @@ router.put(
   requireAuth,
   requireSessionAuth,
   validate({
+    params: approvalIdParamSchema,
     body: updateApprovalPolicySchema,
     errorMessage: 'Validation error',
   }),
   async (req: Request, res: Response) => {
     const principalUserId = req.auth!.userId
-    const policy = await db.approvalPolicy.findUnique({
-      where: { id: req.params.id },
-    })
-    if (!policy) return sendNotFound(res, 'Approval policy')
-    if (policy.principalUserId !== principalUserId) {
-      return sendError(res, 403, 'Forbidden')
-    }
+    try {
+      const policy = await db.approvalPolicy.findUnique({
+        where: { id: req.params.id },
+      })
+      if (!policy) return sendNotFound(res, 'Approval policy')
+      if (policy.principalUserId !== principalUserId) {
+        return sendError(res, 403, 'Forbidden')
+      }
 
-    if (policy.scopedToChildUserId) {
-      const ok = await assertManageStrategyOnChild(
+      if (policy.scopedToChildUserId) {
+        const ok = await assertManageStrategyOnChild(
+          principalUserId,
+          policy.scopedToChildUserId,
+          res
+        )
+        if (!ok) return
+      }
+
+      const { minApprovers, highValueThreshold, approvalTimeoutMs, isActive } =
+        req.body
+
+      const updated = await db.approvalPolicy.update({
+        where: { id: req.params.id },
+        data: {
+          ...(minApprovers !== undefined && { minApprovers }),
+          ...(highValueThreshold !== undefined && { highValueThreshold }),
+          ...(approvalTimeoutMs !== undefined && { approvalTimeoutMs }),
+          ...(isActive !== undefined && { isActive }),
+        },
+      })
+
+      logger.info('[ApprovalPolicy] Updated', {
+        id: req.params.id,
         principalUserId,
-        policy.scopedToChildUserId,
-        res
-      )
-      if (!ok) return
+      })
+
+      res.json({ policy: updated })
+    } catch (err) {
+      if (isPrismaInvalidIdError(err)) {
+        return sendError(res, 400, 'Invalid ID format')
+      }
+      throw err
     }
-
-    const { minApprovers, highValueThreshold, approvalTimeoutMs, isActive } =
-      req.body
-
-    const updated = await db.approvalPolicy.update({
-      where: { id: req.params.id },
-      data: {
-        ...(minApprovers !== undefined && { minApprovers }),
-        ...(highValueThreshold !== undefined && { highValueThreshold }),
-        ...(approvalTimeoutMs !== undefined && { approvalTimeoutMs }),
-        ...(isActive !== undefined && { isActive }),
-      },
-    })
-
-    logger.info('[ApprovalPolicy] Updated', {
-      id: req.params.id,
-      principalUserId,
-    })
-
-    res.json({ policy: updated })
   }
 )
 

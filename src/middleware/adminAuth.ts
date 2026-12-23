@@ -290,14 +290,14 @@ export const ADMIN_SCOPE_CATALOG: Record<AdminScope, ScopeDefinition> = {
   },
   'erasure:write': {
     scope: 'erasure:write',
-    enforcement: 'enforced',
+    enforcement: 'declared-only',
     description: 'Create, approve, reject and execute erasure requests.',
     risk: 'destructive',
     grants: 'Permanently deletes user data.',
     requires:
-      'Execution requires super — approval and execution are deliberately ' +
-      'separated so one operator cannot both authorise and carry out a ' +
-      'deletion.',
+      'No route accepts erasure:write alone — all erasure execution requires ' +
+      'super with dual-control approval and typed confirmation so one operator ' +
+      'cannot both authorise and carry out a deletion.',
   },
   'flags:read': {
     scope: 'flags:read',
@@ -366,7 +366,8 @@ export const ADMIN_SCOPE_CATALOG: Record<AdminScope, ScopeDefinition> = {
   'protection-fund:write': {
     scope: 'protection-fund:write',
     enforcement: 'enforced',
-    description: 'Declare, review and pay out protocol-risk protection fund events.',
+    description:
+      'Declare, review and pay out protocol-risk protection fund events.',
     risk: 'money',
     grants: 'Protection fund event declaration, review and payout operations.',
   },

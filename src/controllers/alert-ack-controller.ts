@@ -3,16 +3,22 @@ import db from '../db'
 import { logger } from '../utils/logger'
 import { publishUserEvent } from '../events/publisher'
 import { verifyAckToken } from '../utils/ackToken'
+import { getPaginationParams } from '../utils/pagination'
+import { ALERT_MAX_SNOOZE_DAYS } from '../validators/alert-validators'
 
-export const ALERT_MAX_SNOOZE_DAYS = 30
+export { ALERT_MAX_SNOOZE_DAYS }
+
+function resolveUserId(req: Request): string | undefined {
+  return req.auth?.userId || (req as any).user?.id || (req as any).userId
+}
 
 export async function snoozeAlertRule(
   req: Request,
   res: Response
 ): Promise<void> {
-  const userId = (req as any).user?.id || (req as any).userId
+  const userId = resolveUserId(req)
   const { id } = req.params
-  const { durationMinutes, until, reason } = req.body
+  const { durationMinutes, until, reason } = req.body ?? {}
 
   if (!userId) {
     res.status(401).json({ error: 'Unauthorized' })
@@ -29,22 +35,32 @@ export async function snoozeAlertRule(
     }
 
     let snoozedUntilDate: Date
+    const nowMs = Date.now()
     const maxSnoozeMs = ALERT_MAX_SNOOZE_DAYS * 24 * 60 * 60 * 1000
-    const maxAllowedDate = new Date(Date.now() + maxSnoozeMs)
+    const maxAllowedDate = new Date(nowMs + maxSnoozeMs)
 
-    if (until) {
+    if (until !== undefined) {
       snoozedUntilDate = new Date(until)
-    } else if (durationMinutes && typeof durationMinutes === 'number') {
-      snoozedUntilDate = new Date(Date.now() + durationMinutes * 60 * 1000)
+    } else if (
+      typeof durationMinutes === 'number' &&
+      Number.isInteger(durationMinutes) &&
+      durationMinutes > 0
+    ) {
+      snoozedUntilDate = new Date(nowMs + durationMinutes * 60 * 1000)
     } else {
-      res
-        .status(400)
-        .json({ error: 'Must provide durationMinutes or until date' })
+      res.status(400).json({
+        error: 'Must provide positive integer durationMinutes or until date',
+      })
       return
     }
 
-    if (isNaN(snoozedUntilDate.getTime())) {
-      res.status(400).json({ error: 'Invalid date provided for snooze' })
+    if (
+      Number.isNaN(snoozedUntilDate.getTime()) ||
+      snoozedUntilDate.getTime() <= nowMs
+    ) {
+      res
+        .status(400)
+        .json({ error: 'Invalid or past date provided for snooze' })
       return
     }
 
@@ -84,9 +100,9 @@ export async function acknowledgeAlert(
   req: Request,
   res: Response
 ): Promise<void> {
-  const userId = (req as any).user?.id || (req as any).userId
+  const userId = resolveUserId(req)
   const { id } = req.params
-  const { fireId, note, ackToken, source = 'API' } = req.body
+  const { fireId, note, ackToken, source = 'API' } = req.body ?? {}
 
   let targetUserId = userId
   let targetRuleId = id
@@ -171,14 +187,21 @@ export async function listAlertFires(
   req: Request,
   res: Response
 ): Promise<void> {
-  const userId = (req as any).user?.id || (req as any).userId
+  const userId = resolveUserId(req)
   const { id } = req.params
-  const limit = parseInt((req.query.limit as string) || '20', 10)
-  const page = parseInt((req.query.page as string) || '1', 10)
-  const skip = (page - 1) * limit
 
   if (!userId) {
     res.status(401).json({ error: 'Unauthorized' })
+    return
+  }
+
+  let page: number
+  let limit: number
+  let skip: number
+  try {
+    ;({ page, limit, skip } = getPaginationParams(req.query))
+  } catch {
+    res.status(400).json({ error: 'Invalid pagination parameters' })
     return
   }
 
