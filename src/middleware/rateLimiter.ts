@@ -2,7 +2,11 @@ import { type Request, type Response, type NextFunction } from 'express'
 import rateLimit, { type RateLimitRequestHandler } from 'express-rate-limit'
 import { resolveRateLimitStore } from './rateLimitStore'
 import { config } from '../config/env'
-import { recordRateLimitHit, updateRateLimitViolations } from '../utils/metrics'
+import {
+  recordRateLimitHit,
+  recordRateLimitRequest,
+  updateRateLimitViolations,
+} from '../utils/metrics'
 import { logger } from '../utils/logger'
 import db from '../db'
 import crypto from 'node:crypto'
@@ -184,6 +188,12 @@ function handleRateLimitExceeded(
   const principal = resolvePrincipal(req)
 
   recordRateLimitHit(routeGroup, options.limiterType, principal.type)
+  recordRateLimitRequest(
+    routeGroup,
+    options.limiterType,
+    principal.type,
+    'blocked'
+  )
 
   // Keep a gauge of the last known blocked-pending count per group so an alert
   // can fire on "requests are being blocked right now" rather than only on
@@ -447,6 +457,7 @@ export function buildRateLimiter(
   opts: BuildRateLimiterOptions
 ): TaggedRateLimiter {
   const usePrincipal = opts.keyByPrincipal !== false
+  const skippedRequests = new WeakSet<Request>()
 
   /**
    * Per-API-key override. Kept as the `max` callback (not the key) so the
@@ -473,7 +484,13 @@ export function buildRateLimiter(
     }),
     standardHeaders: true,
     legacyHeaders: false,
-    skip: opts.skip,
+    skip: opts.skip
+      ? (req: Request) => {
+          const skipped = opts.skip!(req)
+          if (skipped) skippedRequests.add(req)
+          return skipped
+        }
+      : undefined,
     message: {
       error: opts.message ?? 'Too many requests. Please try again later.',
     },
@@ -487,6 +504,14 @@ export function buildRateLimiter(
 
   return tagLimiter((req: Request, res: Response, next: NextFunction): void => {
     limiter(req, res, () => {
+      if (!skippedRequests.has(req)) {
+        recordRateLimitRequest(
+          getRouteGroup(req.path),
+          opts.limiterType,
+          resolvePrincipal(req).type,
+          'allowed'
+        )
+      }
       applyPolicyHeader(req, res, { max: opts.max, windowMs: opts.windowMs })
       next()
     })
@@ -527,6 +552,7 @@ export const rateLimiter = buildRateLimiter({
 export const tieredRateLimiter = (() => {
   const { windowMs, max: anonymousMax } = config.security.anonymousRateLimit
   const { max: authenticatedMax } = config.security.authenticatedRateLimit
+  const skippedRequests = new WeakSet<Request>()
 
   const limiter: RateLimitRequestHandler = rateLimit({
     windowMs,
@@ -548,7 +574,11 @@ export const tieredRateLimiter = (() => {
     },
     standardHeaders: true,
     legacyHeaders: false,
-    skip: isTrusted,
+    skip: (req: Request) => {
+      const skipped = isTrusted(req)
+      if (skipped) skippedRequests.add(req)
+      return skipped
+    },
     message: { error: 'Too many requests. Please try again later.' },
     handler: (req: any, res: any) =>
       handleRateLimitExceeded(req, res, {
@@ -560,6 +590,14 @@ export const tieredRateLimiter = (() => {
 
   return tagLimiter((req: Request, res: Response, next: NextFunction): void => {
     limiter(req, res, () => {
+      if (!skippedRequests.has(req)) {
+        recordRateLimitRequest(
+          getRouteGroup(req.path),
+          'tiered',
+          resolvePrincipal(req).type,
+          'allowed'
+        )
+      }
       applyPolicyHeader(req, res, {
         max: anonymousMax,
         windowMs: config.security.anonymousRateLimit.windowMs,

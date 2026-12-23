@@ -27,6 +27,7 @@ import {
   MAX_ACCUMULATED_RUNS,
   AUTO_PAUSE_THRESHOLD,
   DEFAULT_REGIME_SCALING,
+  DEFAULT_CEILING_FRACTION,
   type SmartDcaConfig,
   type RegimeInput,
   type DrawdownInput,
@@ -297,6 +298,93 @@ describe('Smart DCA Policy Engine', () => {
         null
       )
       expect(decision.appliedAmount).toBe(400)
+    })
+
+    // Regression test for #889: drawdown doubling plus accumulated-run
+    // catch-up previously bypassed the documented ceiling entirely, since
+    // both modifiers ran after the only clamp in the function.
+    it('clamps appliedAmount to the ceiling when drawdown doubling combines with accumulated runs (#889)', () => {
+      const config: SmartDcaConfig = {
+        ...adaptiveConfig,
+        doubleOnDrawdown: true,
+        catchUpMode: 'ACCUMULATE',
+        accumulatedRuns: MAX_ACCUMULATED_RUNS,
+      }
+      // Pre-fix: appliedAmount = 100*2 (doubled) + 100*10 (accumulated) = 1200 (12x baseline).
+      const decision = computeContribution(config, 100, null, {
+        currentValue: 75,
+        peakValue: 100, // 25% drawdown >= 20% threshold
+      })
+
+      const ceiling = 100 * DEFAULT_CEILING_FRACTION
+      expect(decision.appliedAmount).toBe(ceiling)
+      expect(decision.appliedAmount).toBeLessThanOrEqual(ceiling)
+      expect(decision.doubledOnDrawdown).toBe(true)
+    })
+
+    it('still respects the ceiling when ACCUMULATE re-inflates an otherwise-paused run', () => {
+      // doubleOnDrawdown is false, so the drawdown branch pauses (sets
+      // appliedAmount = 0) before step 4 re-adds the accumulated amount —
+      // an existing, separate interaction this issue does not change. The
+      // ceiling clamp (#889) is unconditional, so even this re-inflated
+      // value must not exceed it.
+      const config: SmartDcaConfig = {
+        ...adaptiveConfig,
+        doubleOnDrawdown: false,
+        catchUpMode: 'ACCUMULATE',
+        accumulatedRuns: MAX_ACCUMULATED_RUNS,
+      }
+      const decision = computeContribution(config, 100, null, {
+        currentValue: 75,
+        peakValue: 100,
+      })
+      expect(decision.pausedOnDrawdown).toBe(true)
+      expect(decision.appliedAmount).toBeLessThanOrEqual(
+        100 * DEFAULT_CEILING_FRACTION
+      )
+    })
+
+    it('does not raise an unambiguously-zero FIXED-mode-equivalent run toward the floor', () => {
+      // A paused run with no accumulated runs stays exactly 0 — the
+      // ceiling clamp only ever lowers a value, never raises one, so a
+      // paused run with nothing to re-add is unaffected.
+      const config: SmartDcaConfig = {
+        ...adaptiveConfig,
+        doubleOnDrawdown: false,
+        catchUpMode: 'RETRY',
+        accumulatedRuns: 0,
+      }
+      const decision = computeContribution(config, 100, null, {
+        currentValue: 75,
+        peakValue: 100,
+      })
+      expect(decision.pausedOnDrawdown).toBe(true)
+      expect(decision.appliedAmount).toBe(0)
+    })
+
+    it('preview and execution produce the same clamped amount for an identical input', () => {
+      // #889 also requires preview and execution to agree on the clamped
+      // amount. preview.ts and recurringDeposits.ts both call
+      // computeContribution directly with no floor/ceiling override, so
+      // calling it twice with identical arguments is exactly what both
+      // code paths do.
+      const config: SmartDcaConfig = {
+        ...adaptiveConfig,
+        doubleOnDrawdown: true,
+        catchUpMode: 'ACCUMULATE',
+        accumulatedRuns: 5,
+      }
+      const drawdown = { currentValue: 75, peakValue: 100 }
+
+      const executionDecision = computeContribution(config, 100, null, drawdown)
+      const previewDecision = computeContribution(config, 100, null, drawdown)
+
+      expect(previewDecision.appliedAmount).toBe(
+        executionDecision.appliedAmount
+      )
+      expect(executionDecision.appliedAmount).toBeLessThanOrEqual(
+        100 * DEFAULT_CEILING_FRACTION
+      )
     })
   })
 

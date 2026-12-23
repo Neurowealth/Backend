@@ -44,7 +44,7 @@ jest.mock('../../../src/ws/auth', () => ({
   verifyDelegatedStreamAccess: jest.fn(),
 }))
 jest.mock('../../../src/utils/logger', () => ({
-  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
 }))
 
 const USER = 'user-1'

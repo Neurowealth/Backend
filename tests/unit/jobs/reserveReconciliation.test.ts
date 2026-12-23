@@ -44,7 +44,7 @@ jest.mock('../../../src/services/alerting', () => ({
 }))
 
 jest.mock('../../../src/utils/logger', () => ({
-  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
 }))
 
 // Prom-client gauges are process-global; stub them so the test asserts on the

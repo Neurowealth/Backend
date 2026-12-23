@@ -5,6 +5,7 @@ import {
   evaluateFiatOrder,
   computeFiatLimitsSummary,
   evaluateScheduledFiatRun,
+  convertFiatToBaseCurrency,
   DEFAULT_FIAT_LIMIT_POLICIES,
   HOUR_MS,
   DAY_MS,
@@ -316,8 +317,11 @@ describe('evaluateFiatOrder (#362)', () => {
     expect(afterRefund.allowed).toBe(true)
   })
 
-  it('converts cross-currency orders via FX feed (rateSource: FX_FEED) and fails closed when FX feed is down', () => {
-    // 920 EUR at 0.92 EUR/USD = 1,000 USD (fits TIER_1 perTxnMax = 1000)
+  it('converts cross-currency orders via a verified FX quote (rateSource: FX_FEED) and fails closed when none is supplied (#890)', () => {
+    // 920 EUR at a verified 0.92 EUR/USD rate = 1,000 USD (fits TIER_1 perTxnMax = 1000).
+    // fxRate must be supplied explicitly: there is no live feed integration,
+    // so the caller (the order route / a scheduled job) is responsible for
+    // obtaining and passing a real quote.
     const allowedCrossCcy = evaluateFiatOrder({
       userId: 'user-1',
       direction: 'ON_RAMP',
@@ -326,12 +330,13 @@ describe('evaluateFiatOrder (#362)', () => {
       tier: 'TIER_1',
       recentOrders: [],
       now,
+      fxRate: 1000 / 920,
     })
     expect(allowedCrossCcy.allowed).toBe(true)
     expect(allowedCrossCcy.rateSource).toBe('FX_FEED')
     expect(allowedCrossCcy.baseAmount).toBeCloseTo(1000, 1)
 
-    // 950 EUR > 1,000 USD -> denied by per_txn
+    // 950 EUR at the same verified rate > 1,000 USD -> denied by per_txn
     const deniedCrossCcy = evaluateFiatOrder({
       userId: 'user-1',
       direction: 'ON_RAMP',
@@ -340,11 +345,12 @@ describe('evaluateFiatOrder (#362)', () => {
       tier: 'TIER_1',
       recentOrders: [],
       now,
+      fxRate: 1000 / 920,
     })
     expect(deniedCrossCcy.allowed).toBe(false)
     expect(deniedCrossCcy.reason).toBe('per_txn')
 
-    // FX feed down -> fail closed with fx_unavailable
+    // FX feed explicitly down -> fail closed with fx_unavailable
     const fxDown = evaluateFiatOrder({
       userId: 'user-1',
       direction: 'ON_RAMP',
@@ -358,7 +364,7 @@ describe('evaluateFiatOrder (#362)', () => {
     expect(fxDown.allowed).toBe(false)
     expect(fxDown.reason).toBe('fx_unavailable')
 
-    // Unknown currency -> fail closed with fx_unavailable
+    // Unknown currency with no quote -> fail closed with fx_unavailable
     const unknownCcy = evaluateFiatOrder({
       userId: 'user-1',
       direction: 'ON_RAMP',
@@ -370,6 +376,40 @@ describe('evaluateFiatOrder (#362)', () => {
     })
     expect(unknownCcy.allowed).toBe(false)
     expect(unknownCcy.reason).toBe('fx_unavailable')
+  })
+
+  it('fails closed with fx_unavailable for a supported cross-currency pair when no fxRate is supplied at all (#890)', () => {
+    // This is the exact regression #890 describes: a cross-currency order
+    // with NO fxRate/fxFeedAvailable context (the public order route's
+    // actual production behavior) previously succeeded silently against
+    // the static FX_UNITS_PER_USD table and reported it as rateSource:
+    // 'FX_FEED'. It must now fail closed instead.
+    const noFxContext = evaluateFiatOrder({
+      userId: 'user-1',
+      direction: 'ON_RAMP',
+      amount: 920,
+      currency: 'EUR',
+      tier: 'TIER_1',
+      recentOrders: [],
+      now,
+    })
+    expect(noFxContext.allowed).toBe(false)
+    expect(noFxContext.reason).toBe('fx_unavailable')
+  })
+
+  it('same-currency orders never need an FX quote and are unaffected (#890)', () => {
+    const sameCcy = evaluateFiatOrder({
+      userId: 'user-1',
+      direction: 'ON_RAMP',
+      amount: 500,
+      currency: 'USD',
+      tier: 'TIER_1',
+      recentOrders: [],
+      now,
+    })
+    expect(sameCcy.allowed).toBe(true)
+    expect(sameCcy.rateSource).toBe('FX_FEED')
+    expect(sameCcy.baseAmount).toBe(500)
   })
 
   it('attaches a soft limitWarning when an allowed order pushes a window above LIMIT_SOFT_WARN_PCT', () => {
@@ -565,5 +605,107 @@ describe('validateFiatLimitPolicyLimits (#914)', () => {
     expect(
       validateFiatLimitPolicyLimits({ ...limits, offRampOverrides: null })
     ).toEqual({ ok: true, offRampOverrides: null })
+  })
+})
+
+describe('convertFiatToBaseCurrency (#890)', () => {
+  it('returns rate 1 with no FX quote needed when currencies match', () => {
+    const result = convertFiatToBaseCurrency({
+      amount: 500,
+      fromCurrency: 'usd',
+      baseCurrency: 'USD',
+    })
+    expect(result).toEqual({ baseAmount: 500, rate: 1, rateSource: 'FX_FEED' })
+  })
+
+  it('converts using a verified fxRate and reports rateSource FX_FEED', () => {
+    const result = convertFiatToBaseCurrency({
+      amount: 920,
+      fromCurrency: 'EUR',
+      baseCurrency: 'USD',
+      fxRate: 1000 / 920,
+    })
+    expect(result?.rateSource).toBe('FX_FEED')
+    expect(result?.baseAmount).toBeCloseTo(1000, 1)
+  })
+
+  it('fails closed (returns null) for a cross-currency pair with no fxRate and no allowStaticFallback', () => {
+    const result = convertFiatToBaseCurrency({
+      amount: 920,
+      fromCurrency: 'EUR',
+      baseCurrency: 'USD',
+    })
+    expect(result).toBeNull()
+  })
+
+  it('fails closed when fxFeedAvailable is explicitly false, even if a static rate exists', () => {
+    const result = convertFiatToBaseCurrency({
+      amount: 920,
+      fromCurrency: 'EUR',
+      baseCurrency: 'USD',
+      fxFeedAvailable: false,
+      allowStaticFallback: true,
+    })
+    expect(result).toBeNull()
+  })
+
+  it('fails closed when fxRate is explicitly null (simulated outage), even with allowStaticFallback', () => {
+    const result = convertFiatToBaseCurrency({
+      amount: 920,
+      fromCurrency: 'EUR',
+      baseCurrency: 'USD',
+      fxRate: null,
+      allowStaticFallback: true,
+    })
+    expect(result).toBeNull()
+  })
+
+  it('rejects a non-finite or non-positive fxRate', () => {
+    expect(
+      convertFiatToBaseCurrency({
+        amount: 100,
+        fromCurrency: 'EUR',
+        baseCurrency: 'USD',
+        fxRate: NaN,
+      })
+    ).toBeNull()
+    expect(
+      convertFiatToBaseCurrency({
+        amount: 100,
+        fromCurrency: 'EUR',
+        baseCurrency: 'USD',
+        fxRate: 0,
+      })
+    ).toBeNull()
+    expect(
+      convertFiatToBaseCurrency({
+        amount: 100,
+        fromCurrency: 'EUR',
+        baseCurrency: 'USD',
+        fxRate: -1,
+      })
+    ).toBeNull()
+  })
+
+  it('only uses the static table when allowStaticFallback is explicitly true, and labels it STATIC_FALLBACK, never FX_FEED', () => {
+    const result = convertFiatToBaseCurrency({
+      amount: 920,
+      fromCurrency: 'EUR',
+      baseCurrency: 'USD',
+      allowStaticFallback: true,
+    })
+    expect(result).not.toBeNull()
+    expect(result?.rateSource).toBe('STATIC_FALLBACK')
+    expect(result?.rateSource).not.toBe('FX_FEED')
+  })
+
+  it('still fails closed for an unsupported currency even with allowStaticFallback', () => {
+    const result = convertFiatToBaseCurrency({
+      amount: 100,
+      fromCurrency: 'ZZZ',
+      baseCurrency: 'USD',
+      allowStaticFallback: true,
+    })
+    expect(result).toBeNull()
   })
 })

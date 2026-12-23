@@ -4,6 +4,7 @@
 import {
   getBreakerStatusForUser,
   getBreakerStatusSummary,
+  getOpenProtocolBreakers,
 } from '../../../src/agent/breakerService'
 
 jest.mock('../../../src/db', () => {
@@ -116,6 +117,48 @@ describe('breakerService status surfaces', () => {
       await expect(getBreakerStatusForUser('user-a')).resolves.toEqual({
         global: null,
         affectingYou: [],
+      })
+    })
+  })
+
+  describe('getOpenProtocolBreakers', () => {
+    it('returns protocol names for OPEN and HALF_OPEN PROTOCOL breakers only', async () => {
+      mockFindMany.mockResolvedValue([
+        {
+          id: 'p-open',
+          scope: 'PROTOCOL',
+          scopeKey: 'ProtocolB',
+          state: 'OPEN',
+          trippedRule: 'abnormal_loss',
+        },
+        {
+          id: 'p-half',
+          scope: 'PROTOCOL',
+          scopeKey: 'ProtocolC',
+          state: 'HALF_OPEN',
+          trippedRule: 'manual',
+        },
+        {
+          id: 'p-closed',
+          scope: 'PROTOCOL',
+          scopeKey: 'ProtocolA',
+          state: 'CLOSED',
+          trippedRule: null,
+        },
+        {
+          id: 'g-open',
+          scope: 'GLOBAL',
+          scopeKey: '',
+          state: 'OPEN',
+          trippedRule: 'stale_data',
+        },
+      ])
+
+      const blocked = await getOpenProtocolBreakers()
+
+      expect(blocked).toEqual(['ProtocolB', 'ProtocolC'])
+      expect(mockFindMany).toHaveBeenCalledWith({
+        where: { scope: 'PROTOCOL' },
       })
     })
   })

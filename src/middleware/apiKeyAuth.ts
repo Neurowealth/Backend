@@ -1,12 +1,26 @@
 import type { Request, Response, NextFunction } from 'express'
 import bcrypt from 'bcryptjs'
 import crypto from 'node:crypto'
+import type { Prisma } from '@prisma/client'
 import db from '../db'
 import { logger } from '../utils/logger'
 import { config } from '../config'
 import type { UserScope } from '../auth/scopes'
 
-const prisma = db as any
+type ApiKeyWithUser = Prisma.UserApiKeyGetPayload<{
+  include: {
+    user: {
+      select: {
+        id: true
+        isActive: true
+        walletAddress: true
+        network: true
+      }
+    }
+  }
+}>
+
+const prisma = db
 
 export type AuthKind = 'session' | 'api_key'
 
@@ -60,7 +74,7 @@ export async function authenticateApiKey(
     const now = new Date()
     const tokenPrefix = deriveTokenPrefix(token)
 
-    const key = await prisma.userApiKey.findFirst({
+    const key = (await prisma.userApiKey.findFirst({
       where: {
         id: parsed.keyId,
         tokenPrefix,
@@ -77,7 +91,7 @@ export async function authenticateApiKey(
           },
         },
       },
-    })
+    })) as ApiKeyWithUser | null
 
     if (!key) {
       res.status(401).json({ error: 'Invalid or revoked API key' })
@@ -125,7 +139,7 @@ export async function authenticateApiKey(
       network: key.user.network,
     }
 
-    prisma.userApiKey
+    void prisma.userApiKey
       .update({
         where: { id: key.id },
         data: { lastUsedAt: now, lastUsedIp: req.ip ?? null },

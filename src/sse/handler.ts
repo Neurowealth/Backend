@@ -8,6 +8,36 @@ import { REPLAY_PAGE_LIMIT, readAfterSeq } from '../events/store'
 import { countSseConnectionsFor, registerSseConnection } from './registry'
 import { type UserEventTopic, type UserEventEnvelope } from '../events/types'
 
+// Narrow shapes for the expected query/header fields instead of casting
+// `req.query`/`req.headers` to `any` (#980); values are further validated
+// below via `firstString`/`parseSafeEventSeq` before use.
+type SseQuery = {
+  topics?: string | string[]
+  afterSeq?: string | string[]
+  ticket?: string | string[]
+}
+
+type SseHeaders = {
+  'last-event-id'?: string | string[]
+  authorization?: string | string[]
+  'sec-websocket-protocol'?: string | string[]
+}
+
+function firstString(value: string | string[] | undefined): string | undefined {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value) && typeof value[0] === 'string') return value[0]
+  return undefined
+}
+
+function parseNonNegativeInt(value: string | undefined): number | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const parsed = Number.parseInt(trimmed, 10)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null
+  return parsed
+}
+
 export const SSE_HEARTBEAT_MS = 15000
 export const SSE_MAX_BUFFER_BYTES = 64 * 1024 // 64KB backpressure threshold
 /**
@@ -69,8 +99,8 @@ export async function handleSseConnection(
     if (unsubscribe) {
       try {
         unsubscribe()
-      } catch {
-        // ignore
+      } catch (err) {
+        logger.debug('SSE unsubscribe failed during cleanup', { err })
       }
       unsubscribe = null
     }
@@ -84,8 +114,11 @@ export async function handleSseConnection(
         res.write(
           `event: session_revoked\ndata: ${JSON.stringify({ reason })}\n\n`
         )
-      } catch {
-        // socket may already be gone
+      } catch (err) {
+        logger.debug('SSE write of session_revoked failed; socket may already be gone', {
+          err,
+          reason,
+        })
       }
     }
     cleanup()
@@ -97,9 +130,20 @@ export async function handleSseConnection(
     cleanup()
   })
 
+  const headers: SseHeaders = {
+    'last-event-id': req.headers['last-event-id'],
+    authorization: req.headers.authorization,
+    'sec-websocket-protocol': req.headers['sec-websocket-protocol'],
+  }
+  const query: SseQuery = {
+    topics: req.query.topics as string | string[] | undefined,
+    afterSeq: req.query.afterSeq as string | string[] | undefined,
+    ticket: req.query.ticket as string | string[] | undefined,
+  }
+
   const auth = await authenticateStreamRequest(
-    req.headers as any,
-    req.query as any
+    headers as Record<string, string | string[] | undefined>,
+    query as Record<string, string | string[] | undefined>
   )
 
   if (closed || res.destroyed) {
@@ -120,8 +164,7 @@ export async function handleSseConnection(
   }
 
   // Parse requested topics
-  const requestedTopicsStr =
-    typeof req.query.topics === 'string' ? req.query.topics : ''
+  const requestedTopicsStr = firstString(query.topics) ?? ''
   const requestedTopics = requestedTopicsStr
     ? (requestedTopicsStr.split(',').map((t) => t.trim()) as UserEventTopic[])
     : auth.allowedTopics
@@ -163,11 +206,31 @@ export async function handleSseConnection(
     close: closeStream,
   })
 
-  // Check Last-Event-ID or afterSeq. A valid header takes precedence; a
-  // malformed/negative/unsafe value is ignored and falls back to the query
-  // param, then to 0 (live-only, no replay).
-  const parsedLastEventId = parseSafeEventSeq(req.headers['last-event-id'])
-  const parsedAfterSeq = parseSafeEventSeq(req.query.afterSeq)
+  // Check Last-Event-ID or afterSeq (must be a non-negative integer). A
+  // malformed value in either returns an explicit error rather than
+  // silently falling back, so a buggy client finds out immediately.
+  const lastEventIdHeader = firstString(req.headers['last-event-id'])
+  const afterSeqParam = firstString(req.query.afterSeq as string | string[] | undefined)
+  const parsedLastEventId = parseNonNegativeInt(lastEventIdHeader)
+  const parsedAfterSeq = parseNonNegativeInt(afterSeqParam)
+
+  if (lastEventIdHeader !== undefined && parsedLastEventId === null) {
+    res.write(
+      `event: error\ndata: ${JSON.stringify({ error: 'invalid_last_event_id' })}\n\n`
+    )
+    cleanup()
+    res.end()
+    return
+  }
+  if (afterSeqParam !== undefined && parsedAfterSeq === null) {
+    res.write(
+      `event: error\ndata: ${JSON.stringify({ error: 'invalid_after_seq' })}\n\n`
+    )
+    cleanup()
+    res.end()
+    return
+  }
+
   const afterSeq = parsedLastEventId ?? parsedAfterSeq ?? 0
 
   let isReplaying = afterSeq > 0

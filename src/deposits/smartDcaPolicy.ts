@@ -359,6 +359,19 @@ export function computeContribution(
     reasoning += ` | +${accumulated} accumulated run(s) (${extraAmount.toFixed(2)} added)`
   }
 
+  // 4b. Re-apply the documented ceiling after drawdown doubling and
+  // accumulated-run catch-up, both of which can push appliedAmount above
+  // the promised bound (#889). Ceiling-only (not floor): a paused run's
+  // intentional 0 must never be pulled *up* toward the floor, but if
+  // accumulation re-inflates it past the ceiling, the ceiling still
+  // applies — the acceptance criterion is "never exceeds the ceiling",
+  // full stop, not "unless it was paused first".
+  const ceiling = baselineAmount * DEFAULT_CEILING_FRACTION
+  if (appliedAmount > ceiling) {
+    reasoning += ` | Clamped from ${appliedAmount.toFixed(2)} to ceiling ${ceiling.toFixed(2)} (${DEFAULT_CEILING_FRACTION}x baseline)`
+    appliedAmount = ceiling
+  }
+
   // 5. Allocation legs
   const allocationLegs =
     plan.allocationMap && appliedAmount > 0
