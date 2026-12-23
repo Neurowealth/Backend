@@ -42,7 +42,17 @@ export async function getUserPreference(
   channel: NotificationChannel,
   category: NotificationCategory
 ): Promise<NotificationPreference | null> {
-  const preference = await db.notificationPreference.findUnique({
+  const model = (
+    db as unknown as {
+      notificationPreference?: {
+        findUnique?: (args: unknown) => Promise<unknown>
+      }
+    }
+  )?.notificationPreference
+  if (!model?.findUnique) {
+    return null
+  }
+  const preference = await model.findUnique({
     where: {
       userId_channel_category: {
         userId,
@@ -195,13 +205,26 @@ export async function disableChannel(
   return preferences
 }
 
+function isHourInQuietWindow(
+  hour: number,
+  startHour: number,
+  endHour: number
+): boolean {
+  if (startHour === endHour) return false
+  if (startHour > endHour) {
+    return hour >= startHour || hour < endHour
+  }
+  return hour >= startHour && hour < endHour
+}
+
 /**
  * Check if a notification should be sent based on preferences
  */
 export async function shouldSendNotification(
   userId: string,
   channel: NotificationChannel,
-  category: NotificationCategory
+  category: NotificationCategory,
+  now: Date = new Date()
 ): Promise<boolean> {
   const preference = await getUserPreference(userId, channel, category)
 
@@ -223,19 +246,10 @@ export async function shouldSendNotification(
 
   // Check quiet hours
   if (preference.quietHours?.enabled) {
-    const now = new Date()
     const userHour = getHourInTimezone(now, preference.quietHours.timezone)
     const { startHour, endHour } = preference.quietHours
-
-    // Handle overnight quiet hours (e.g., 22:00 to 06:00)
-    if (startHour > endHour) {
-      if (userHour >= startHour || userHour < endHour) {
-        return false
-      }
-    } else {
-      if (userHour >= startHour && userHour < endHour) {
-        return false
-      }
+    if (isHourInQuietWindow(userHour, startHour, endHour)) {
+      return false
     }
   }
 
@@ -462,7 +476,8 @@ export async function getDeliveryStatus(
       lower === 'telegram' ||
       lower === 'whatsapp' ||
       lower === 'email' ||
-      lower === 'sms'
+      lower === 'sms' ||
+      lower === 'push'
     )
       return lower
     return 'email'
