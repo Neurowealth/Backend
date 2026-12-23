@@ -112,12 +112,12 @@ router.post(
   '/:id/approve',
   requireAuth,
   requireSessionAuth,
-  idempotent({ required: false, ttlSeconds: 86400 }),
   validate({
     params: approvalIdParamSchema,
     body: approveSchema,
     errorMessage: 'Validation error',
   }),
+  idempotent({ required: false, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
       const result = await decide(
@@ -138,12 +138,12 @@ router.post(
   '/:id/reject',
   requireAuth,
   requireSessionAuth,
-  idempotent({ required: false, ttlSeconds: 86400 }),
   validate({
     params: approvalIdParamSchema,
     body: rejectSchema,
     errorMessage: 'Validation error',
   }),
+  idempotent({ required: false, ttlSeconds: 86400 }),
   async (req: Request, res: Response) => {
     try {
       const result = await decide(

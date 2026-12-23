@@ -37,8 +37,8 @@ router.post(
   '/',
   requireAuth,
   requireScope('goals:write'),
-  idempotent({ required: false, ttlSeconds: 86400 }),
   validate({ body: createGoalSchema }),
+  idempotent({ required: false, ttlSeconds: 86400 }),
   createGoalHandler
 )
 

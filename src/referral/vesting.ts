@@ -203,12 +203,15 @@ export async function evaluateReferredBalanceCheckpoint(params: {
     const snapshots = await database.yieldSnapshot?.findMany?.({
       where: {
         position: { userId: params.referredUserId },
-        timestamp: { lte: upperBound },
+        // `YieldSnapshot` records the observation time as `snapshotAt`; there is
+        // no `timestamp` column (querying one threw, was swallowed, and every
+        // checkpoint silently fell back to live balances).
+        snapshotAt: { lte: upperBound },
       },
-      orderBy: { timestamp: 'desc' },
+      orderBy: { snapshotAt: 'desc' },
       take: requiredM * 5,
       select: {
-        timestamp: true,
+        snapshotAt: true,
         principalAmount: true,
         yieldAmount: true,
       },
@@ -219,9 +222,9 @@ export async function evaluateReferredBalanceCheckpoint(params: {
       const byBucket = new Map<string, Decimal>()
       for (const s of snapshots) {
         const ts =
-          s.timestamp instanceof Date
-            ? s.timestamp.toISOString().slice(0, 13)
-            : String(s.timestamp ?? '')
+          s.snapshotAt instanceof Date
+            ? s.snapshotAt.toISOString().slice(0, 13)
+            : String(s.snapshotAt ?? '')
         const val = new Decimal(s.principalAmount ?? 0).plus(
           new Decimal(s.yieldAmount ?? 0)
         )
@@ -231,7 +234,15 @@ export async function evaluateReferredBalanceCheckpoint(params: {
         .slice(0, requiredM)
         .map((d) => d.toNumber())
     }
-  } catch {
+  } catch (err) {
+    // Never swallow this silently: a broken checkpoint query used to look
+    // identical to "no snapshots exist" and quietly downgraded vesting to live
+    // balances, forfeiting (or over-paying) tranches.
+    logger.error('[ReferralVesting] YieldSnapshot checkpoint query failed', {
+      referredUserId: params.referredUserId,
+      upperBound: upperBound.toISOString(),
+      error: err instanceof Error ? err.message : String(err),
+    })
     snapshotTotals = []
   }
 
@@ -292,7 +303,10 @@ export async function evaluateReferredBalanceCheckpoint(params: {
       }
     }
   } catch (err) {
-    logger.debug('Failed to load live positions for vesting balance check', { err })
+    logger.error('[ReferralVesting] Live position balance query failed', {
+      referredUserId: params.referredUserId,
+      error: err instanceof Error ? err.message : String(err),
+    })
   }
 
   if (liveBalance.greaterThanOrEqualTo(threshold)) {

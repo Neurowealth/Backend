@@ -11,7 +11,7 @@ import {
   extractTelegramRetryAfter,
 } from '../utils/telegram-client'
 import {
-  sendWhatsAppMessage,
+  sendTwilioMessageNow,
   isWhatsAppTransientError,
   extractWhatsAppRetryAfter,
 } from '../utils/twilio-client'
@@ -220,7 +220,7 @@ export class MessageDeliveryService {
       priority: input.priority || 'NORMAL',
       attempts: 0,
       maxAttempts: input.maxAttempts || config.messaging.maxRetries || 5,
-      nextAttemptAt: null,
+      nextAttemptAt: input.nextAttemptAt ?? null,
       lastError: null,
       providerMessageId: null,
       metadata: input.metadata || null,
@@ -234,7 +234,9 @@ export class MessageDeliveryService {
 
     await this.persistRecord(record)
 
-    const shouldSendImmediate = options?.immediate ?? true
+    const shouldSendImmediate =
+      options?.immediate ??
+      (record.nextAttemptAt ? record.nextAttemptAt.getTime() <= now.getTime() : true)
     if (shouldSendImmediate) {
       return await this.dispatchSingle(record)
     }
@@ -277,10 +279,13 @@ export class MessageDeliveryService {
         const to = record.recipient.startsWith('whatsapp:')
           ? record.recipient
           : `whatsapp:${record.recipient}`
-        const sid = await sendWhatsAppMessage({
-          to,
-          body: record.body,
-        })
+        const sid = await sendTwilioMessageNow(
+          {
+            to,
+            body: record.body,
+          },
+          'whatsapp'
+        )
         providerMessageId = sid
       } else {
         throw new Error(`Unsupported message channel: ${record.channel}`)
@@ -392,10 +397,13 @@ export class MessageDeliveryService {
               const to = fallback.recipient.startsWith('whatsapp:')
                 ? fallback.recipient
                 : `whatsapp:${fallback.recipient}`
-              fallbackProviderId = await sendWhatsAppMessage({
-                to,
-                body: record.body,
-              })
+              fallbackProviderId = await sendTwilioMessageNow(
+                {
+                  to,
+                  body: record.body,
+                },
+                'whatsapp'
+              )
             }
 
             record.status = 'DELIVERED'
@@ -505,19 +513,20 @@ export class MessageDeliveryService {
     // Try resolving alternate channel via linked user records
     try {
       if (record.channel === 'WHATSAPP') {
-        // Fallback from WhatsApp to Telegram
+        // Fallback from WhatsApp to Telegram (#878)
         if (record.userId) {
+          const { findTelegramUserByUserId, findTelegramUserByWalletAddress } =
+            await import('../telegram/userManager')
           const user = await db.user.findUnique({
             where: { id: record.userId },
             select: { walletAddress: true },
           })
-          if (user?.walletAddress) {
-            const { getTelegramUser } = await import('../telegram/userManager')
-            // Check memory store for matching wallet
-            const tlgUser = getTelegramUser(user.walletAddress)
-            if (tlgUser?.chatId) {
-              return { channel: 'TELEGRAM', recipient: tlgUser.chatId }
-            }
+          const tlgUser =
+            (user?.walletAddress
+              ? await findTelegramUserByWalletAddress(user.walletAddress)
+              : null) ?? (await findTelegramUserByUserId(record.userId))
+          if (tlgUser?.linked && tlgUser.chatId) {
+            return { channel: 'TELEGRAM', recipient: tlgUser.chatId }
           }
         }
       } else if (record.channel === 'TELEGRAM') {

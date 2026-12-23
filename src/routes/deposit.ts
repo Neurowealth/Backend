@@ -25,19 +25,19 @@ const depositSchema = z.object({
 // Middleware chain:
 //   1. requireAuth  — ensures the request is authenticated
 //   2. requireScope — ensures caller has deposit:write scope
-//   3. idempotent   — ensures retries do not trigger duplicate deposits (#483)
-//   4. sensitiveRateLimiter — tight rate limit for money movement
-//   5. validate     — validates req.body against depositSchema
+//   3. validate     — validates req.body against depositSchema before consuming idempotency keys (#876)
+//   4. idempotent   — ensures retries do not trigger duplicate deposits (#483)
+//   5. sensitiveRateLimiter — tight rate limit for money movement
 // On success, delegates the actual transaction processing to the shared
 // controller, tagging it as a 'DEPOSIT' operation.
 router.post(
   '/',
   requireAuth,
   requireScope('deposit:write'),
+  validate({ body: depositSchema, errorMessage: 'Validation error' }),
   idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   // #473 — fund movement, same reasoning as withdrawals.
   sensitiveRateLimiter,
-  validate({ body: depositSchema, errorMessage: 'Validation error' }),
   async (req: Request, res: Response, next) => {
     try {
       await processOnChainTransaction(req, res, 'DEPOSIT')

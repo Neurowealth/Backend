@@ -103,11 +103,11 @@ router.post(
   '/',
   requireAuth,
   requireScope('loans:write'),
+  validate({ body: originateLoanSchema, errorMessage: 'Validation error' }),
   // Pledging collateral is irreversible from the caller's side: the position
   // stops being withdrawable the moment this commits.
   idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
   sensitiveRateLimiter,
-  validate({ body: originateLoanSchema, errorMessage: 'Validation error' }),
   requireSubAccountPermission('BORROW'),
   async (req: Request, res: Response) => {
     const { positionId, amount, assetSymbol } = req.body as {
@@ -153,10 +153,10 @@ router.post(
   '/:loanId/repay',
   requireAuth,
   requireScope('loans:write'),
-  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
-  sensitiveRateLimiter,
   validate({ params: loanIdParamSchema, errorMessage: 'Invalid loan ID' }),
   validate({ body: repayLoanSchema, errorMessage: 'Validation error' }),
+  idempotent({ required: true, failClosed: true, ttlSeconds: 86400 }),
+  sensitiveRateLimiter,
   requireSubAccountPermission('BORROW'),
   async (req: Request, res: Response) => {
     const { loanId } = req.params as unknown as { loanId: string }
