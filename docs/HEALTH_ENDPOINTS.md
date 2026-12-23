@@ -175,6 +175,35 @@ echo "Service ready"
 
 ---
 
+### `GET /health/deep`
+
+**Purpose:** Authenticated per-dependency check.
+
+**Authentication:** `INTERNAL_SERVICE_TOKEN`, sent as `X-Internal-Token` or as a
+bearer token. Returns `401` if the token is wrong or none is configured.
+
+**Dependencies checked:**
+
+| Check        | Criticality  | What it does                             |
+|--------------|--------------|------------------------------------------|
+| `database`   | critical     | Runs `SELECT 1`                          |
+| `agentLoop`  | critical     | Checks the agent loop is running and ticking |
+| `stellarRpc` | non-critical | Fetches the latest ledger                |
+| `twilio`     | non-critical | Fetches the Twilio account               |
+
+**Status Code:** `503` only when a critical check is `unhealthy`; otherwise
+`200`. Any check that is not healthy is listed in `degradedDependencies`, and
+the overall `status` is then `degraded` or `unhealthy`. See
+[DEPLOYMENT.md](DEPLOYMENT.md#health-probes) for timeouts and metrics.
+
+**Price and FX feeds are not checked (#1057).** No check reports on them, so a
+`healthy` response says nothing about price data. At present display-currency
+conversion uses a static rate table (`src/utils/fxConvert.ts`), and the market
+price lookup for tax lots is a stub that returns no price
+(`src/tax/pricing.ts`).
+
+---
+
 ## Dependency Graph
 
 ```

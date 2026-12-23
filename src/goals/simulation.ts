@@ -8,6 +8,7 @@
 
 import db from '../db'
 import { logger } from '../utils/logger'
+import crypto from 'node:crypto'
 import {
   resolveEffectiveConfig,
   parseStrategyConfig,
@@ -51,6 +52,17 @@ export interface SimulateGoalInput {
   iterations?: number
   seed?: number
   mode?: 'bootstrap' | 'parametric'
+}
+
+/**
+ * When the caller does not supply a seed we generate one with crypto so the
+ * value is both unpredictable and reproducible (the seed is included in the
+ * response so callers can replay the exact same run).
+ */
+function generateSeed(): number {
+  // 31-bit positive integer — compatible with every Monte Carlo seeder that
+  // stores the seed as a signed 32-bit int.
+  return crypto.randomInt(1, 2_147_483_647)
 }
 
 /**
@@ -214,7 +226,9 @@ export async function simulateGoal(
 
   // 6. Check cache
   const iterations = input.iterations ?? 1000
-  const seed = input.seed ?? Math.floor(Math.random() * 2147483647)
+  // If the caller did not supply a seed, generate one with crypto so the run
+  // is reproducible and the seed is returned in the response (#1000).
+  const seed = input.seed ?? generateSeed()
   const mode = input.mode ?? 'bootstrap'
 
   const cacheKey = buildMonteCarloCacheKey(

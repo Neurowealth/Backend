@@ -4,6 +4,7 @@
  */
 
 import db from '../db'
+import type { Prisma } from '@prisma/client'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { logger } from '../utils/logger'
 import {
@@ -256,52 +257,39 @@ export async function shouldSendNotification(
 }
 
 /**
- * If a notification is enabled for the user/channel/category but currently
- * suppressed due to quiet hours, returns the Date when the quiet window ends
- * so callers can defer rather than drop the notification. Returns null when
- * disabled or not inside quiet hours.
+ * Build the canonical payload covered by an unsubscribe token.
+ *
+ * New tokens always bind the channel and (optional) category so a token minted
+ * for one notification type can never be replayed against another. The
+ * legacy userId:timestamp form is retained only for callers that pass no
+ * channel at all; `processUnsubscribe` always supplies a channel, so it can
+ * never accept a legacy token.
  */
-export async function getQuietHoursDeferUntil(
+function unsubscribeTokenPayload(
   userId: string,
-  channel: NotificationChannel,
-  category: NotificationCategory,
-  now: Date = new Date()
-): Promise<Date | null> {
-  const preference = await getUserPreference(userId, channel, category)
-  if (!preference || !preference.enabled || !preference.quietHours?.enabled) {
-    return null
+  timestamp: string | number,
+  channel?: NotificationChannel,
+  category?: NotificationCategory
+): string {
+  if (channel === undefined) {
+    return `${userId}:${timestamp}`
   }
-
-  const { startHour, endHour, timezone } = preference.quietHours
-  const { hour: userHour, minute: userMinute } = getTimePartsInTimezone(
-    now,
-    timezone
-  )
-  if (!isHourInQuietWindow(userHour, startHour, endHour)) {
-    return null
-  }
-
-  // Step hourly starting from the next local top-of-hour (:00 in timezone)
-  // until the quiet window ends (handles DST and half-hour offsets cleanly).
-  const baseMinuteMs = Math.floor(now.getTime() / 60_000) * 60_000
-  const minutesToNextLocalHour = 60 - userMinute
-  let candidate = new Date(baseMinuteMs + minutesToNextLocalHour * 60_000)
-
-  for (let i = 0; i < 24; i++) {
-    const candidateHour = getHourInTimezone(candidate, timezone)
-    if (!isHourInQuietWindow(candidateHour, startHour, endHour)) {
-      return candidate
-    }
-    candidate = new Date(candidate.getTime() + 60 * 60_000)
-  }
-
-  return null
+  return JSON.stringify([
+    userId,
+    channel,
+    category === undefined ? null : category,
+    String(timestamp),
+  ])
 }
 
-export function generateUnsubscribeToken(userId: string): string {
+export function generateUnsubscribeToken(
+  userId: string,
+  channel?: NotificationChannel,
+  category?: NotificationCategory
+): string {
   const secret = getUnsubscribeSecret()
   const timestamp = Date.now()
-  const payload = `${userId}:${timestamp}`
+  const payload = unsubscribeTokenPayload(userId, timestamp, channel, category)
   const signature = createHmac('sha256', secret)
     .update(payload)
     .digest('base64url')
@@ -309,17 +297,33 @@ export function generateUnsubscribeToken(userId: string): string {
 }
 
 /**
- * Verify unsubscribe token
+ * Verify unsubscribe token, binding it to the exact user, channel, and
+ * category it was minted for. Omitting `category` only matches a token that
+ * was itself minted without a category (explicit channel-wide unsubscribe) —
+ * it never widens a category-scoped token.
  */
-export function verifyUnsubscribeToken(token: string, userId: string): boolean {
+export function verifyUnsubscribeToken(
+  token: string,
+  userId: string,
+  channel?: NotificationChannel,
+  category?: NotificationCategory
+): boolean {
   try {
-    const [timestamp, signature] = token.split('.')
+    const parts = token.split('.')
+    if (parts.length !== 2) return false
+    const [timestamp, signature] = parts
     if (!timestamp || !signature || !/^\d+$/.test(timestamp)) {
       return false
     }
 
+    const payload = unsubscribeTokenPayload(
+      userId,
+      timestamp,
+      channel,
+      category
+    )
     const expectedSignature = createHmac('sha256', getUnsubscribeSecret())
-      .update(`${userId}:${timestamp}`)
+      .update(payload)
       .digest()
     const providedSignature = Buffer.from(signature, 'base64url')
     if (
@@ -363,8 +367,16 @@ export async function processUnsubscribe(
 ): Promise<UnsubscribeConfirmation> {
   const correlationId = generateCorrelationId()
   return runWithCorrelationIdAsync(correlationId, async () => {
-    // Verify token
-    if (!verifyUnsubscribeToken(request.token, request.userId)) {
+    // Verify token is bound to this exact user/channel/category. A
+    // category-scoped token cannot be widened by omitting `category`.
+    if (
+      !verifyUnsubscribeToken(
+        request.token,
+        request.userId,
+        request.channel,
+        request.category
+      )
+    ) {
       throw new Error('Invalid or expired unsubscribe token')
     }
 
@@ -381,17 +393,23 @@ export async function processUnsubscribe(
 
     // Disable preferences
     for (const category of categories) {
+      const existing = await getUserPreference(
+        request.userId,
+        request.channel,
+        category
+      )
+
       await setPreference(request.userId, request.channel, category, false, {
         updatedBy: 'user',
       })
 
-      // Log unsubscribe action
+      // Log unsubscribe action with the preference's real prior state.
       await logPreferenceChange({
         userId: request.userId,
         action: 'unsubscribed',
         channel: request.channel,
         category,
-        previousValue: true, // Assume it was enabled
+        previousValue: existing?.enabled ?? false,
         newValue: false,
         changedBy: 'user',
         metadata: {
@@ -564,6 +582,66 @@ export async function getDeliveryStatus(
   return [...byKey.values()]
 }
 
+// Keys that must never reach the audit trail even if a caller stuffs them
+// into preference metadata (#995).
+const SENSITIVE_METADATA_KEY =
+  /secret|token|password|authorization|api[_-]?key|credential/i
+
+function sanitizeAuditValue(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet()
+): unknown {
+  if (
+    value === undefined ||
+    typeof value === 'function' ||
+    typeof value === 'symbol'
+  ) {
+    return undefined
+  }
+  if (value instanceof Date) return value.toISOString()
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return undefined
+    seen.add(value)
+    return value
+      .map((v) => sanitizeAuditValue(v, seen))
+      .filter((v) => v !== undefined)
+  }
+  if (value !== null && typeof value === 'object') {
+    if (seen.has(value)) return undefined
+    seen.add(value)
+    const out: Record<string, unknown> = {}
+    for (const [key, v] of Object.entries(value)) {
+      if (SENSITIVE_METADATA_KEY.test(key)) continue
+      const sanitized = sanitizeAuditValue(v, seen)
+      if (sanitized !== undefined) out[key] = sanitized
+    }
+    return out
+  }
+  return value
+}
+
+/**
+ * #995 — audit metadata is persisted as JSON. Strip non-serializable values
+ * (undefined, functions, symbols), redact secret-looking keys, and round-trip
+ * through JSON so only a `Prisma.InputJsonValue`-safe shape is written.
+ */
+export function sanitizeAuditMetadata(
+  metadata: Record<string, unknown> | undefined
+): Prisma.InputJsonValue | undefined {
+  if (metadata === undefined) return undefined
+  try {
+    const sanitized = sanitizeAuditValue(metadata)
+    const json = JSON.stringify(sanitized)
+    if (json === undefined) return undefined
+    return JSON.parse(json) as Prisma.InputJsonValue
+  } catch {
+    logger.warn(
+      '[Notifications] Dropping non-serializable preference audit metadata'
+    )
+    return undefined
+  }
+}
+
 /**
  * Log preference change to audit trail
  */
@@ -580,7 +658,7 @@ async function logPreferenceChange(
       newValue: log.newValue,
       changedBy: log.changedBy,
       changedAt: new Date(),
-      metadata: log.metadata as any,
+      metadata: sanitizeAuditMetadata(log.metadata),
     },
   })
 }
@@ -600,36 +678,36 @@ export async function getPreferenceAuditLog(
   return logs as NotificationPreferenceAuditLog[]
 }
 
-/**
- * Get current hour and minute in a specific timezone (0..23, 0..59).
- */
-function getTimePartsInTimezone(
-  date: Date,
-  timezone: string
-): { hour: number; minute: number } {
+function isValidTimeZone(timezone: string): boolean {
   try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      hour: 'numeric',
-      minute: 'numeric',
-      hourCycle: 'h23',
-    }).formatToParts(date)
-    const hourPart = parts.find((p) => p.type === 'hour')?.value
-    const minutePart = parts.find((p) => p.type === 'minute')?.value
-    const hour = parseInt(hourPart ?? '', 10)
-    const minute = parseInt(minutePart ?? '', 10)
-    return {
-      hour: Number.isFinite(hour) ? hour % 24 : date.getUTCHours(),
-      minute: Number.isFinite(minute) ? minute % 60 : date.getUTCMinutes(),
-    }
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone })
+    return true
   } catch {
-    return { hour: date.getUTCHours(), minute: date.getUTCMinutes() }
+    return false
   }
 }
 
 /**
- * Get current hour in a specific timezone
+ * Get current hour (0-23) in a specific timezone (#996).
+ *
+ * Invalid IANA timezones fall back to UTC rather than throwing inside
+ * `Intl.DateTimeFormat`, and any unexpected formatted output falls back to
+ * the UTC hour so quiet-hours logic never sees NaN. `hourCycle: 'h23'`
+ * guarantees a 0-23 range (hour12 formatting can emit "24" at midnight).
  */
-function getHourInTimezone(date: Date, timezone: string): number {
-  return getTimePartsInTimezone(date, timezone).hour
+export function getHourInTimezone(date: Date, timezone: string): number {
+  const tz =
+    typeof timezone === 'string' && isValidTimeZone(timezone) ? timezone : 'UTC'
+  try {
+    const formatted = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hour: 'numeric',
+      hourCycle: 'h23',
+    }).format(date)
+    const hour = parseInt(formatted, 10)
+    if (!Number.isNaN(hour) && hour >= 0 && hour <= 23) return hour
+  } catch {
+    // fall through to UTC
+  }
+  return date.getUTCHours()
 }

@@ -11,6 +11,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { xdr } from '@stellar/stellar-sdk'
 import { logger } from '../utils/logger'
+import { randomFloat } from '../utils/rng'
 import db from '../db'
 import { updateDlqSize } from '../utils/metrics'
 import { config } from '../config'
@@ -64,7 +65,7 @@ export const BACKOFF_MAX_MS = 3_600_000 // 1 h
  */
 export function computeBackoffMs(
   retryCount: number,
-  rng: () => number = Math.random
+  rng: () => number = randomFloat
 ): number {
   const exp = Math.min(BACKOFF_BASE_MS * 2 ** retryCount, BACKOFF_MAX_MS)
   const jitter = 0.5 + rng() // uniform(0.5, 1.5)
@@ -162,12 +163,27 @@ function toDomain(row: PrismaDeadLetterRow): DeadLetterEvent {
 
 export class DeadLetterQueue {
   static async add(event: any, errorMsg: string): Promise<DeadLetterEvent> {
+    const identity = {
+      contractId: event?.contractId ?? 'unknown',
+      txHash: event?.txHash ?? 'unknown',
+      eventType: event?.type ?? 'unknown',
+      ledger: typeof event?.ledger === 'number' ? event.ledger : 0,
+    }
+
+    // A failed batch is retried event-by-event after the batch transaction
+    // rolls back, so the same event can reach add() twice. No DB unique
+    // constraint exists on these four columns yet; skip an existing entry
+    // rather than creating a duplicate DLQ row on the second write.
+    const existing = await (db as any).deadLetterEvent.findFirst({
+      where: identity,
+    })
+    if (existing) {
+      return toDomain(existing)
+    }
+
     const row = await (db as any).deadLetterEvent.create({
       data: {
-        contractId: event?.contractId ?? 'unknown',
-        txHash: event?.txHash ?? 'unknown',
-        eventType: event?.type ?? 'unknown',
-        ledger: typeof event?.ledger === 'number' ? event.ledger : 0,
+        ...identity,
         error: errorMsg,
         payload: buildPayload(event),
         status: 'PENDING' as const,
@@ -214,7 +230,7 @@ export class DeadLetterQueue {
     poisoned: number
   }> {
     const now = opts.now ?? (() => new Date())
-    const rng = opts.rng ?? Math.random
+    const rng = opts.rng ?? randomFloat
 
     const rows: PrismaDeadLetterRow[] = await (
       db as any

@@ -20,6 +20,7 @@ export interface AuditHashInput {
   payloadHash: string
   blockType: AuditBlockType
   timestamp: string
+  payloadCount?: number
 }
 
 export const GENESIS_AUDIT_HASH =
@@ -77,14 +78,24 @@ export function aggregatePayloadHash(payloads: unknown[]): string {
   )
 }
 
+/**
+ * v1 (legacy) material: height|prevHash|payloadHash|blockType|timestamp
+ * v2 material: v2|height|prevHash|payloadHash|blockType|timestamp|payloadCount
+ *
+ * Blocks created before v2 have no payloadCount and are verified with v1.
+ */
 export function computeAuditHash({
   height,
   prevHash,
   payloadHash,
   blockType,
   timestamp,
+  payloadCount,
 }: AuditHashInput): string {
-  const material = `${height}|${prevHash}|${payloadHash}|${blockType}|${timestamp}`
+  const material =
+    payloadCount === undefined
+      ? `${height}|${prevHash}|${payloadHash}|${blockType}|${timestamp}`
+      : `v2|${height}|${prevHash}|${payloadHash}|${blockType}|${timestamp}|${payloadCount}`
   return 'sha256:' + crypto.createHash('sha256').update(material).digest('hex')
 }
 
@@ -120,38 +131,60 @@ export function verifyAuditChain(blocks: AuditBlockLike[]): {
     const expectedTimestamp = new Date(block.createdAt).toISOString()
 
     if (index === 0) {
-      if (block.height !== 0) {
-        return {
-          valid: false,
-          height: block.height,
-          blocksChecked: index + 1,
-          firstInvalidBlock: {
-            ...block,
-            reason: 'Genesis block must be height 0',
-          },
+      if (block.height === 0) {
+        if (block.prevHash !== GENESIS_AUDIT_HASH) {
+          return {
+            valid: false,
+            height: block.height,
+            blocksChecked: index + 1,
+            firstInvalidBlock: {
+              ...block,
+              reason: 'Genesis prevHash does not match the documented constant',
+            },
+          }
         }
-      }
 
-      if (block.prevHash !== GENESIS_AUDIT_HASH) {
-        return {
-          valid: false,
-          height: block.height,
-          blocksChecked: index + 1,
-          firstInvalidBlock: {
-            ...block,
-            reason: 'Genesis prevHash does not match the documented constant',
-          },
+        if (block.hash !== GENESIS_AUDIT_HASH) {
+          return {
+            valid: false,
+            height: block.height,
+            blocksChecked: index + 1,
+            firstInvalidBlock: {
+              ...block,
+              reason: 'Genesis hash does not match the documented constant',
+            },
+          }
         }
-      }
-
-      if (block.hash !== GENESIS_AUDIT_HASH) {
+      } else if (block.height === 1 && block.prevHash === GENESIS_AUDIT_HASH) {
+        // Existing writers begin at height 1 and link directly to the
+        // documented genesis hash; no separate height-0 row is required.
+        const expectedHash = computeAuditHash({
+          height: block.height,
+          prevHash: block.prevHash,
+          payloadHash: block.payloadHash,
+          blockType: block.blockType,
+          timestamp: expectedTimestamp,
+          payloadCount: block.payloadCount ?? undefined,
+        })
+        if (block.hash !== expectedHash) {
+          return {
+            valid: false,
+            height: block.height,
+            blocksChecked: index + 1,
+            firstInvalidBlock: {
+              ...block,
+              reason: `Hash mismatch: expected ${expectedHash} but received ${block.hash}`,
+            },
+          }
+        }
+      } else {
         return {
           valid: false,
           height: block.height,
           blocksChecked: index + 1,
           firstInvalidBlock: {
             ...block,
-            reason: 'Genesis hash does not match the documented constant',
+            reason: 'First audit block must be genesis height 0 or height 1 linked to the genesis hash',
           },
         }
       }
@@ -186,6 +219,7 @@ export function verifyAuditChain(blocks: AuditBlockLike[]): {
         payloadHash: block.payloadHash,
         blockType: block.blockType,
         timestamp: expectedTimestamp,
+        payloadCount: block.payloadCount ?? undefined,
       })
 
       if (block.hash !== expectedHash) {
@@ -229,12 +263,14 @@ export function appendAuditBlock(params: {
   createdAt: Date
 } {
   const timestamp = params.createdAt.toISOString()
+  const payloadCount = params.payloads?.length ?? 0
   const hash = computeAuditHash({
     height: params.height,
     prevHash: params.prevHash,
     payloadHash: params.payloadHash,
     blockType: params.blockType,
     timestamp,
+    payloadCount,
   })
 
   return {
@@ -242,7 +278,7 @@ export function appendAuditBlock(params: {
     prevHash: params.prevHash,
     hash,
     blockType: params.blockType,
-    payloadCount: params.payloads?.length ?? 0,
+    payloadCount,
     payloadHash: params.payloadHash,
     createdAt: params.createdAt,
   }

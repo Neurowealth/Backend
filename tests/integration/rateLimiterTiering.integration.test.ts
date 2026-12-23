@@ -12,11 +12,14 @@
  */
 
 const mockRecordRateLimitHit = jest.fn()
+const mockRecordRateLimitRequest = jest.fn()
 const mockUpdateRateLimitViolations = jest.fn()
 const mockUserApiKeyFindFirst = jest.fn()
 
 jest.mock('../../src/utils/metrics', () => ({
   recordRateLimitHit: (...args: unknown[]) => mockRecordRateLimitHit(...args),
+  recordRateLimitRequest: (...args: unknown[]) =>
+    mockRecordRateLimitRequest(...args),
   updateRateLimitViolations: (...args: unknown[]) =>
     mockUpdateRateLimitViolations(...args),
 }))
@@ -58,6 +61,7 @@ jest.mock('../../src/config/env', () => ({
   },
 }))
 
+import { createHash } from 'node:crypto'
 import express, {
   type Request,
   type Response,
@@ -139,9 +143,25 @@ describe('resolvePrincipal', () => {
     expect(principal.type).toBe('anonymous')
   })
 
-  it('keys API keys by key id, not by the full secret', () => {
+  it('does not give an unverified nwk_ token its own bucket', () => {
     const principal = resolvePrincipal(
       fakeRequest({
+        header: ((name: string) =>
+          name === 'Authorization'
+            ? 'Bearer nwk_key-1_secretpart'
+            : undefined) as never,
+      })
+    )
+    expect(principal).toEqual({
+      type: 'anonymous',
+      key: 'ip:203.0.113.10',
+    })
+  })
+
+  it('keys a verified API key by key id, not by the full secret', () => {
+    const principal = resolvePrincipal(
+      fakeRequest({
+        apiKeyId: 'key-1',
         header: ((name: string) =>
           name === 'Authorization'
             ? 'Bearer nwk_key-1_secretpart'
@@ -154,12 +174,14 @@ describe('resolvePrincipal', () => {
   it('never leaks the API key secret into the bucket key', () => {
     const principal = resolvePrincipal(
       fakeRequest({
+        rateLimitApiKeyId: 'key-1',
         header: ((name: string) =>
           name === 'Authorization'
             ? 'Bearer nwk_key-1_supersecret'
             : undefined) as never,
       })
     )
+    expect(principal.type).toBe('api_key')
     expect(principal.key).not.toContain('supersecret')
   })
 
@@ -258,6 +280,7 @@ describe('tieredRateLimiter', () => {
   })
 
   it('keeps separate budgets for two API keys behind one IP', async () => {
+    mockUserApiKeyFindFirst.mockResolvedValue({ rateLimitPerMin: null })
     const app = appWith(tieredRateLimiter)
     for (let i = 0; i < 5; i++) {
       await request(app)
@@ -295,6 +318,73 @@ describe('tieredRateLimiter', () => {
     expect(second.status).toBe(429)
   })
 
+  it('does not let anonymous clients mint buckets with random nwk_ tokens', async () => {
+    mockUserApiKeyFindFirst.mockResolvedValue(null)
+    const limiter = buildRateLimiter({
+      windowMs: 900000,
+      max: 3,
+      limiterType: 'test-unverified-tokens',
+      tier: 'global',
+    })
+    const app = appWith(limiter)
+
+    for (let i = 0; i < 3; i++) {
+      const res = await request(app)
+        .get('/api/v1/portfolio')
+        .set('Authorization', `Bearer nwk_mint${i}_secret${i}`)
+      expect(res.status).toBe(200)
+    }
+
+    const blocked = await request(app)
+      .get('/api/v1/portfolio')
+      .set('Authorization', 'Bearer nwk_mint4_secret4')
+
+    expect(blocked.status).toBe(429)
+  })
+
+  it("does not let a wrong secret lower a real API key's quota", async () => {
+    const correctToken = 'nwk_keyWrongSecret_correctSecret'
+    const wrongToken = 'nwk_keyWrongSecret_wrongSecret'
+    const correctPrefix =
+      'sha256:' + createHash('sha256').update(correctToken).digest('hex')
+
+    mockUserApiKeyFindFirst.mockImplementation((args: any) => {
+      if (
+        args?.where?.id === 'keyWrongSecret' &&
+        args?.where?.tokenPrefix === correctPrefix
+      ) {
+        return Promise.resolve({ rateLimitPerMin: 1 })
+      }
+      return Promise.resolve(null)
+    })
+
+    const limiter = buildRateLimiter({
+      windowMs: 900000,
+      max: 5,
+      limiterType: 'test-wrong-secret',
+      tier: 'global',
+    })
+    const app = appWith(limiter)
+
+    const wrong = await request(app)
+      .get('/api/v1/portfolio')
+      .set('Authorization', `Bearer ${wrongToken}`)
+    expect(wrong.status).toBe(200)
+    expect(wrong.headers['ratelimit-limit']).toBe('5')
+
+    const first = await request(app)
+      .get('/api/v1/portfolio')
+      .set('Authorization', `Bearer ${correctToken}`)
+    expect(first.status).toBe(200)
+    expect(first.headers['ratelimit-limit']).toBe('1')
+    expect(first.headers['ratelimit-remaining']).toBe('0')
+
+    const second = await request(app)
+      .get('/api/v1/portfolio')
+      .set('Authorization', `Bearer ${correctToken}`)
+    expect(second.status).toBe(429)
+  })
+
   it('records a blocked request with its principal type', async () => {
     const app = appWith(tieredRateLimiter)
     for (let i = 0; i < 3; i++) {
@@ -310,6 +400,7 @@ describe('tieredRateLimiter', () => {
   })
 
   it('records a blocked API-key request as api_key, not anonymous', async () => {
+    mockUserApiKeyFindFirst.mockResolvedValue({ rateLimitPerMin: null })
     const app = appWith(tieredRateLimiter)
     for (let i = 0; i < 3; i++) {
       await request(app)

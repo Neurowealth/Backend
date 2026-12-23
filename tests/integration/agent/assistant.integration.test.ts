@@ -63,9 +63,18 @@ jest.mock('../../../src/config/redis', () => ({
   cacheDel: jest.fn().mockResolvedValue(undefined),
 }))
 
+const mockIsFeatureEnabled = jest.fn().mockReturnValue(true)
+jest.mock('../../../src/config/featureFlags', () => ({
+  isFeatureEnabled: (...args: unknown[]) => mockIsFeatureEnabled(...args),
+}))
+
 import { handleAssistantMessage } from '../../../src/agent/assistant/assistant'
 import { clearAllPendingToolConfirmations } from '../../../src/agent/assistant/confirmations'
-import { resetBudgetsForTests } from '../../../src/agent/assistant/budget'
+import {
+  getPerUserTokenSpendForTests,
+  resetBudgetsForTests,
+} from '../../../src/agent/assistant/budget'
+import { config } from '../../../src/config/env'
 
 function textBlock(text: string) {
   return { type: 'text', text }
@@ -87,6 +96,7 @@ const USER_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 describe('assistant orchestrator (#318)', () => {
   beforeEach(() => {
     jest.clearAllMocks()
+    mockIsFeatureEnabled.mockReturnValue(true)
     clearAllPendingToolConfirmations()
     resetBudgetsForTests()
   })
@@ -249,6 +259,25 @@ describe('assistant orchestrator (#318)', () => {
     expect(mockCreate).toHaveBeenCalledTimes(2)
   })
 
+  it('never calls the planner or a tool when ai_assistant_tool_calling is disabled', async () => {
+    mockIsFeatureEnabled.mockReturnValue(false)
+
+    const reply = await handleAssistantMessage({
+      userId: USER_ID,
+      channel: 'api',
+      message: 'withdraw 25 usdc',
+    })
+
+    expect(mockIsFeatureEnabled).toHaveBeenCalledWith(
+      'ai_assistant_tool_calling',
+      { entityId: USER_ID }
+    )
+    expect(mockCreate).not.toHaveBeenCalled()
+    expect(mockExecuteWithdraw).not.toHaveBeenCalled()
+    expect(reply.usedFallback).toBe(true)
+    expect(reply.text).toMatch(/specific command/i)
+  })
+
   it('degrades gracefully to a fallback reply when the model is unavailable', async () => {
     mockCreate.mockRejectedValue(new Error('upstream 503'))
 
@@ -260,5 +289,76 @@ describe('assistant orchestrator (#318)', () => {
 
     expect(reply.usedFallback).toBe(true)
     expect(reply.text.length).toBeGreaterThan(0)
+  })
+
+  it('records round-1 token spend when round 2 throws (#901)', async () => {
+    mockPositionFindMany.mockResolvedValue([
+      { currentValue: 100, yieldEarned: 5, status: 'ACTIVE' },
+    ])
+
+    mockCreate
+      .mockResolvedValueOnce(
+        messageResponse([toolUseBlock('call-1', 'portfolio_value', {})])
+      )
+      .mockRejectedValueOnce(new Error('upstream 503 on round 2'))
+
+    const reply = await handleAssistantMessage({
+      userId: USER_ID,
+      channel: 'api',
+      message: "what's my portfolio worth?",
+    })
+
+    expect(reply.usedFallback).toBe(true)
+    // Round 1 used 100 input + 50 output = 150 tokens; must not be dropped.
+    expect(getPerUserTokenSpendForTests(USER_ID)).toBe(150)
+  })
+
+  it('rejects concurrent requests that exceed reserved multi-round budget (#901)', async () => {
+    const originalBudget = config.assistant.perUserTokenBudget
+    // Fits 1 request's full multi-round reservation (3 * 1500 = 4500) but not 2 (9000).
+    ;(config.assistant as { perUserTokenBudget: number }).perUserTokenBudget =
+      5000
+
+    try {
+      let releaseModel!: () => void
+      const gate = new Promise<void>((resolve) => {
+        releaseModel = resolve
+      })
+
+      mockCreate.mockImplementation(async () => {
+        await gate
+        return messageResponse([textBlock('All done.')])
+      })
+
+      const p1 = handleAssistantMessage({
+        userId: USER_ID,
+        channel: 'api',
+        message: 'request 1',
+      })
+      const p2 = handleAssistantMessage({
+        userId: USER_ID,
+        channel: 'api',
+        message: 'request 2',
+      })
+      const p3 = handleAssistantMessage({
+        userId: USER_ID,
+        channel: 'api',
+        message: 'request 3',
+      })
+
+      releaseModel()
+      const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+
+      expect(r1.usedFallback).toBe(false)
+      expect(r2.usedFallback).toBe(true)
+      expect(r2.text).toMatch(/a lot of requests/i)
+      expect(r3.usedFallback).toBe(true)
+      expect(r3.text).toMatch(/a lot of requests/i)
+      expect(mockCreate).toHaveBeenCalledTimes(1)
+      expect(getPerUserTokenSpendForTests(USER_ID)).toBe(150)
+    } finally {
+      ;(config.assistant as { perUserTokenBudget: number }).perUserTokenBudget =
+        originalBudget
+    }
   })
 })

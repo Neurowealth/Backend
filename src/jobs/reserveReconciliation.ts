@@ -66,9 +66,13 @@ export async function reconcileOnce(): Promise<{
           )
           // low sponsor alert handled elsewhere; set metric only
         }
-      } catch {}
+      } catch (err) {
+        logger.debug('Sponsor reserve gauge update failed for one key', { err })
+      }
     }
-  } catch {}
+  } catch (err) {
+    logger.debug('Sponsor reserve gauge update failed', { err })
+  }
 
   // check pending outbox ops to avoid false drift
   const pendingOps = await db.outboxOp.findMany({
@@ -187,6 +191,8 @@ export async function runReserveReconciliation(): Promise<void> {
     })
     recordBackgroundJob(jobName, 'failed', durationMs / 1000)
     recordJobFailure(jobName, durationMs, err)
+    // Rethrow so resilientScheduler retries and records the run as failed (#772)
+    throw err
   }
 }
 

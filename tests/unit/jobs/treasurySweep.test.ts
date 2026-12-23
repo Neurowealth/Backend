@@ -13,11 +13,13 @@ import { alertingService } from '../../../src/services/alerting'
 jest.mock('../../../src/db', () => ({
   __esModule: true,
   default: {
-    treasuryAccount: { findMany: jest.fn() },
+    treasuryAccount: { findMany: jest.fn(), findFirst: jest.fn() },
     treasurySweepPolicy: { findFirst: jest.fn() },
     treasurySweep: { create: jest.fn(), update: jest.fn() },
     multisigEnvelope: { create: jest.fn() },
     adminAuditLog: { create: jest.fn() },
+    outboxOp: { findUnique: jest.fn() },
+    $transaction: jest.fn(),
   },
 }))
 jest.mock('../../../src/stellar/client', () => ({
@@ -39,6 +41,11 @@ const mockEnqueue = enqueueOutboxOp as jest.Mock
 
 beforeEach(() => {
   jest.clearAllMocks()
+  mockDb.$transaction.mockImplementation((fn: any) => fn(mockDb))
+  mockDb.treasuryAccount.findFirst.mockImplementation(({ where }: any) =>
+    Promise.resolve({ publicKey: `G${where.tier}`, tier: where.tier })
+  )
+  mockDb.outboxOp.findUnique.mockResolvedValue(null)
 })
 
 describe('validateHysteresis', () => {
@@ -114,6 +121,8 @@ describe('executeSweep', () => {
     await executeSweep({
       fromTier: 'HOT',
       toTier: 'WARM',
+      fromPublicKey: 'GHOT0000000000000000000000000000000000000000000000000000',
+      toPublicKey: 'GWARM000000000000000000000000000000000000000000000000000',
       asset: 'XLM',
       amount: '1000',
       reason: 'hot_over_high_band',
@@ -146,6 +155,9 @@ describe('executeSweep', () => {
       executeSweep({
         fromTier: 'HOT',
         toTier: 'WARM',
+        fromPublicKey:
+          'GHOT0000000000000000000000000000000000000000000000000000',
+        toPublicKey: 'GWARM000000000000000000000000000000000000000000000000000',
         asset: 'XLM',
         amount: '1000',
         reason: 'hot_over_high_band',
@@ -166,7 +178,10 @@ describe('executeEmergencySweep', () => {
   it('enqueues without checking any policy requiresApprovalAbove', async () => {
     mockDb.treasurySweep.create.mockResolvedValue({ id: 'sweep-3' })
     mockDb.treasurySweep.update.mockResolvedValue({})
-    mockEnqueue.mockResolvedValue({ id: 'op-2' })
+    mockEnqueue.mockImplementation(async (_tx: any, params: any) => ({
+      id: 'op-2',
+      payload: params.payload,
+    }))
 
     await executeEmergencySweep(
       'HOT',
@@ -187,7 +202,10 @@ describe('executeEmergencySweep', () => {
   it('writes a distinct AdminAuditLog row', async () => {
     mockDb.treasurySweep.create.mockResolvedValue({ id: 'sweep-4' })
     mockDb.treasurySweep.update.mockResolvedValue({})
-    mockEnqueue.mockResolvedValue({ id: 'op-3' })
+    mockEnqueue.mockImplementation(async (_tx: any, params: any) => ({
+      id: 'op-3',
+      payload: params.payload,
+    }))
 
     await executeEmergencySweep(
       'WARM',
@@ -203,6 +221,80 @@ describe('executeEmergencySweep', () => {
         data: expect.objectContaining({ action: 'treasury.emergency_sweep' }),
       })
     )
+  })
+})
+
+describe('executeEmergencySweep input and idempotency guards (#915)', () => {
+  it.each(['abc', 'NaN', '-5', '0'])(
+    'rejects amount %s before writing a sweep',
+    async (amount) => {
+      await expect(
+        executeEmergencySweep('HOT', 'COLD', 'XLM', amount, 'admin-1', 'r')
+      ).rejects.toThrow('positive number')
+      expect(mockDb.treasurySweep.create).not.toHaveBeenCalled()
+      expect(mockEnqueue).not.toHaveBeenCalled()
+    }
+  )
+
+  it('rejects fromTier === toTier', async () => {
+    await expect(
+      executeEmergencySweep('HOT', 'HOT', 'XLM', '10', 'admin-1', 'r')
+    ).rejects.toThrow('must differ')
+    expect(mockDb.treasurySweep.create).not.toHaveBeenCalled()
+  })
+
+  it('derives the outbox key from the idempotency key and returns the existing sweep on retry', async () => {
+    mockDb.treasurySweep.create.mockResolvedValue({ id: 'sweep-5' })
+    mockDb.treasurySweep.update.mockResolvedValue({})
+    mockEnqueue.mockImplementation(async (_tx: any, params: any) => ({
+      id: 'op-5',
+      idempotencyKey: params.idempotencyKey,
+      payload: params.payload,
+    }))
+
+    const first = await executeEmergencySweep(
+      'HOT',
+      'COLD',
+      'XLM',
+      '10',
+      'admin-1',
+      'r',
+      undefined,
+      { idempotencyKey: 'retry-key-123' }
+    )
+    expect(first).toEqual({
+      sweepId: 'sweep-5',
+      outboxOpId: 'op-5',
+      duplicate: false,
+    })
+    const outboxKey = mockEnqueue.mock.calls[0][1].idempotencyKey
+    expect(outboxKey).toMatch(/^TREASURY_SWEEP:EMERGENCY:IDEM:[a-f0-9]{64}$/)
+    expect(outboxKey).not.toContain('sweep-5')
+
+    mockDb.outboxOp.findUnique.mockResolvedValue({
+      id: 'op-5',
+      payload: mockEnqueue.mock.calls[0][1].payload,
+    })
+    jest.clearAllMocks()
+    mockDb.$transaction.mockImplementation((fn: any) => fn(mockDb))
+
+    const second = await executeEmergencySweep(
+      'HOT',
+      'COLD',
+      'XLM',
+      '10',
+      'admin-1',
+      'r',
+      undefined,
+      { idempotencyKey: 'retry-key-123' }
+    )
+    expect(second).toEqual({
+      sweepId: 'sweep-5',
+      outboxOpId: 'op-5',
+      duplicate: true,
+    })
+    expect(mockDb.treasurySweep.create).not.toHaveBeenCalled()
+    expect(mockEnqueue).not.toHaveBeenCalled()
   })
 })
 
@@ -252,6 +344,9 @@ describe('previewTreasurySweep (#620)', () => {
       executeSweep({
         fromTier: 'HOT',
         toTier: 'WARM',
+        fromPublicKey:
+          'GHOT0000000000000000000000000000000000000000000000000000',
+        toPublicKey: 'GWARM000000000000000000000000000000000000000000000000000',
         asset: 'XLM',
         amount: '1000',
         reason: 'hot_over_high_band',
@@ -278,6 +373,9 @@ describe('previewTreasurySweep (#620)', () => {
       executeSweep({
         fromTier: 'HOT',
         toTier: 'WARM',
+        fromPublicKey:
+          'GHOT0000000000000000000000000000000000000000000000000000',
+        toPublicKey: 'GWARM000000000000000000000000000000000000000000000000000',
         asset: 'XLM',
         amount: '1000',
         reason: 'hot_over_high_band',

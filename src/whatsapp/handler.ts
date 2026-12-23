@@ -1,3 +1,4 @@
+import { addCadence, formatUtcDate } from '../utils/cadence'
 /**
  * WhatsApp message handler.
  *
@@ -311,24 +312,15 @@ async function executeIntent(
         return { body: 'Your account is not fully set up yet.' }
       }
       // First run is one full interval from now (not immediately).
-      const nextRunAt = new Date()
-      switch (cadence) {
-        case 'WEEKLY':
-          nextRunAt.setDate(nextRunAt.getDate() + 7)
-          break
-        case 'BIWEEKLY':
-          nextRunAt.setDate(nextRunAt.getDate() + 14)
-          break
-        case 'MONTHLY':
-          nextRunAt.setMonth(nextRunAt.getMonth() + 1)
-          break
-      }
+      const anchor = new Date()
+      const nextRunAt = addCadence(cadence, anchor)
       const plan = await db.recurringDepositPlan.create({
         data: {
           userId: user.id,
           amount,
           assetSymbol: 'USDC',
           cadence,
+          cadenceAnchorDay: anchor.getUTCDate(),
           nextRunAt,
         },
       })
@@ -337,7 +329,7 @@ async function executeIntent(
           '✅ *Recurring deposit created*',
           `Amount: *${amount} USDC*`,
           `Schedule: *${cadence}*`,
-          `First run: _${nextRunAt.toLocaleDateString()}_`,
+          `First run: _${formatUtcDate(nextRunAt)}_`,
           '_Your deposits will run automatically on schedule._',
         ].join('\n'),
       }
@@ -576,7 +568,7 @@ export async function handleWhatsAppMessage(
   if (!user.verified) {
     const codeFromMessage = extractOtpCode(message)
     if (codeFromMessage) {
-      const success = verifyOtp(normalizedPhone, codeFromMessage)
+      const success = await verifyOtp(normalizedPhone, codeFromMessage)
       if (success) {
         // Verified: show the wallet address and the command menu.
         const wallet = getUserWalletAddress(normalizedPhone)
@@ -594,7 +586,7 @@ export async function handleWhatsAppMessage(
 
     // Send OTP for new user or re-send if not verified
     // (each non-code message from an unverified user generates a fresh code)
-    const otp = generateOtp(normalizedPhone)
+    const otp = await generateOtp(normalizedPhone)
     return { body: formatOtpMessage(otp) }
   }
 

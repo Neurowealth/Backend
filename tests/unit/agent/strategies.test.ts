@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import {
   MaxYieldStrategy,
   TargetAllocationStrategy,
@@ -385,5 +387,47 @@ describe('TargetAllocationStrategy — riskCeiling', () => {
     expect(decision.shouldRebalance).toBe(false)
     expect(decision.targetProtocol).toBe('Blend')
     expect(decision.reasoning).toBe(NO_ELIGIBLE_PROTOCOLS_REASON)
+  })
+})
+
+describe('Strategy cost model grounding (#1020)', () => {
+  it('contains no wei-based math or stubbed estimateRebalanceCosts in strategies.ts', () => {
+    const strategiesSource = fs.readFileSync(
+      path.resolve(__dirname, '../../../src/agent/strategies.ts'),
+      'utf8'
+    )
+    expect(strategiesSource).not.toContain('estimateRebalanceCosts')
+    expect(strategiesSource).not.toMatch(/\/\s*1e18/)
+    expect(strategiesSource).not.toMatch(/parseInt\(\s*amount\s*\)/)
+  })
+
+  it('TargetAllocationStrategy uses the grounded estimateRebalanceCost model', async () => {
+    const strategy = new TargetAllocationStrategy()
+    const decision = await strategy.analyze({
+      currentProtocol: 'Blend',
+      totalAmount: '10000000000000000000000',
+      currentApy: 5.0,
+      availableProtocols: [
+        makeProtocol({ name: 'Stellar DEX', apy: 6.0 }),
+        makeProtocol({ name: 'Blend', apy: 5.0 }),
+      ],
+      thresholds: defaultThresholds,
+      userStrategyPreferences: [
+        {
+          userId: 'user-1',
+          strategyName: 'TARGET_ALLOCATION',
+          targetAllocations: { Blend: 20, 'Stellar DEX': 80 },
+        },
+      ],
+      feeSnapshot: {
+        recommendedBaseFee: 100,
+        congestionLevel: 'low',
+        fetchedAt: new Date(),
+      },
+    })
+
+    expect(decision.shouldRebalance).toBe(true)
+    expect(decision.details?.costBreakdown).toBeDefined()
+    expect(decision.details?.dataConfidence).toBe('measured')
   })
 })

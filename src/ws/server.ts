@@ -19,6 +19,7 @@ import { config } from '../config/env'
 import { logger } from '../utils/logger'
 import { recordWsHandshake, setWsConnectionsActive } from '../utils/metrics'
 import { getLocalSubscribers } from '../events/hub'
+import { closeUserSseConnections } from '../sse/registry'
 import { authenticateHandshake } from './auth'
 import { StreamConnection, WS_CLOSE } from './connection'
 
@@ -61,14 +62,29 @@ function pruneHandshakeWindows(): void {
   }
 }
 
+/**
+ * Whether the immediate peer is a trusted proxy. Mirrors the TRUST_PROXY env
+ * flag: unset or falsy means X-Forwarded-For is ignored entirely.
+ */
+function proxyIsTrusted(): boolean {
+  const raw = (process.env.TRUST_PROXY ?? '').trim().toLowerCase()
+  return raw !== '' && raw !== 'false' && raw !== '0' && raw !== 'no'
+}
+
 function clientIp(req: IncomingMessage): string {
-  // Behind the same proxies the REST surface sits behind; TRUST_PROXY governs
-  // whether X-Forwarded-For is meaningful, so honour the first hop when present.
+  // X-Forwarded-For is only meaningful when TRUST_PROXY says the immediate
+  // peer is a proxy we control. Otherwise any client can forge it, so key on
+  // the socket address instead.
+  const remote = req.socket.remoteAddress ?? 'unknown'
   const forwarded = req.headers['x-forwarded-for']
-  if (typeof forwarded === 'string' && forwarded.length > 0) {
+  if (
+    proxyIsTrusted() &&
+    typeof forwarded === 'string' &&
+    forwarded.length > 0
+  ) {
     return forwarded.split(',')[0].trim()
   }
-  return req.socket.remoteAddress ?? 'unknown'
+  return remote
 }
 
 function rejectUpgrade(socket: Duplex, status: number, message: string): void {
@@ -235,28 +251,34 @@ export async function closeWebSocketServer(
 }
 
 /**
- * Force-close every socket bound to a user's stream.
+ * Force-close every live transport bound to a user's stream — WebSockets and
+ * SSE responses alike (#904).
  *
  * The per-connection session recheck already catches revocation within
  * WS_SESSION_RECHECK_MS; this is the immediate path for code that knows a
- * session died right now (logout, account deactivation) and does not want to
- * wait out that interval. Local to this pod — the recheck remains the backstop
- * for sockets held elsewhere.
+ * session died right now (logout, account deactivation, anomaly) and does not
+ * want to wait out that interval. Local to this pod — the recheck remains the
+ * backstop for connections held elsewhere.
  */
 export function closeUserSockets(streamUserId: string, reason: string): number {
   const subscribers = getLocalSubscribers(streamUserId)
-  let closed = 0
+  let wsClosed = 0
 
   for (const connection of connections) {
     if (connection.streamUserId !== streamUserId) continue
     connection.close(WS_CLOSE.AUTH_REVOKED, reason)
-    closed++
+    wsClosed++
   }
+
+  const sseClosed = closeUserSseConnections(streamUserId, reason)
+  const closed = wsClosed + sseClosed
 
   if (closed > 0) {
     logger.info('[WS] Force-closed sockets for user', {
       streamUserId,
       closed,
+      wsClosed,
+      sseClosed,
       knownSubscribers: subscribers.length,
       reason,
     })

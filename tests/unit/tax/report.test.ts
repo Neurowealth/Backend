@@ -374,6 +374,77 @@ describe('buildTaxReport — jurisdiction long-term treatment (#839)', () => {
   })
 })
 
+describe('buildTaxReport — calendar-month holding periods (#906)', () => {
+  function asJurisdiction(taxJurisdiction: string) {
+    mockDb.user.findUnique.mockResolvedValue({
+      accountingMethod: 'FIFO',
+      methodEffectiveAt: null,
+      taxJurisdiction,
+    })
+  }
+
+  function heldFrom(acquiredAt: string, disposedAt: string) {
+    return disposalRow({
+      disposedAt: new Date(disposedAt),
+      proceeds: '110',
+      costBasis: '100',
+      realizedGain: '10',
+      lot: {
+        acquiredAt: new Date(acquiredAt),
+        acquisitionPrice: '100',
+        transaction: { txHash: 'deposit-hash' },
+      },
+    })
+  }
+
+  it('US: exactly one year is short-term; one day more is long-term', async () => {
+    asJurisdiction('US')
+
+    mockDb.lotDisposal.findMany.mockResolvedValue([
+      heldFrom('2023-03-01T00:00:00Z', '2024-03-01T00:00:00Z'),
+    ])
+    const exactlyOneYear = await buildTaxReport('user-1', 2024)
+    expect(exactlyOneYear.disposals[0].longTerm).toBe(false)
+
+    mockDb.lotDisposal.findMany.mockResolvedValue([
+      heldFrom('2023-03-01T00:00:00Z', '2024-03-02T00:00:00Z'),
+    ])
+    const oneDayMore = await buildTaxReport('user-1', 2024)
+    expect(oneDayMore.disposals[0].longTerm).toBe(true)
+  })
+
+  it('DE: exactly one year remains short-term', async () => {
+    asJurisdiction('DE')
+
+    mockDb.lotDisposal.findMany.mockResolvedValue([
+      heldFrom('2023-03-01T00:00:00Z', '2024-03-01T00:00:00Z'),
+    ])
+    const report = await buildTaxReport('user-1', 2024)
+
+    expect(report.disposals[0].longTerm).toBe(false)
+    expect(report.totals.exemptGain).toBe('0')
+  })
+
+  it('AU: one day short of 12 months is short-term; exactly 12 months is long-term', async () => {
+    asJurisdiction('AU')
+
+    // AU FY2023-24 runs 2023-07-01 to 2024-06-30, covering both disposals.
+    mockDb.lotDisposal.findMany.mockResolvedValue([
+      heldFrom('2023-03-01T00:00:00Z', '2024-02-29T00:00:00Z'),
+    ])
+    const oneDayShort = await buildTaxReport('user-1', 2023)
+    expect(oneDayShort.disposals[0].longTerm).toBe(false)
+    expect(oneDayShort.totals.discountApplied).toBe('0')
+
+    mockDb.lotDisposal.findMany.mockResolvedValue([
+      heldFrom('2023-03-01T00:00:00Z', '2024-03-01T00:00:00Z'),
+    ])
+    const exactlyTwelveMonths = await buildTaxReport('user-1', 2023)
+    expect(exactlyTwelveMonths.disposals[0].longTerm).toBe(true)
+    expect(exactlyTwelveMonths.totals.discountApplied).toBe('5')
+  })
+})
+
 describe('buildTaxReport — UK/AU tax-year boundaries (#844)', () => {
   function asJurisdiction(taxJurisdiction: string) {
     mockDb.user.findUnique.mockResolvedValue({

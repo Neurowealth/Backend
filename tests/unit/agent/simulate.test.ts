@@ -4,6 +4,7 @@ import {
   simulateImmediate,
   simulateHistorical,
   buildSimulationRateSeries,
+  buildSimulationToken,
   SIMULATE_MAX_WINDOW_DAYS,
   ImmediateSimulationResult,
   HistoricalSimulationResult,
@@ -259,5 +260,76 @@ describe('buildSimulationRateSeries — window bounds', () => {
       SIMULATE_MAX_WINDOW_DAYS
     )
     expect(dataCaveats.some((c) => /simulation cap/i.test(c))).toBe(true)
+  })
+})
+
+describe('#870 — exposureCaps and defaultMaxFraction in simulation', () => {
+  it('buildSimulationToken commits to exposureCaps and defaultMaxFraction deterministically', () => {
+    const asOf = '2026-01-10T00:00:00.000Z'
+    const base: EffectiveStrategyConfig = {
+      strategyName: 'MAX_YIELD',
+      riskCeiling: 50,
+    }
+    const cappedA: EffectiveStrategyConfig = {
+      ...base,
+      defaultMaxFraction: 0.5,
+      exposureCaps: {
+        Blend: { maxFraction: 0.4 },
+        Luma: { maxFraction: 0.3, maxAbsolute: '10000' },
+      },
+    }
+    const cappedAReordered: EffectiveStrategyConfig = {
+      ...base,
+      defaultMaxFraction: 0.5,
+      exposureCaps: {
+        Luma: { maxFraction: 0.3, maxAbsolute: '10000' },
+        Blend: { maxFraction: 0.4 },
+      },
+    }
+    const cappedB: EffectiveStrategyConfig = {
+      ...base,
+      defaultMaxFraction: 0.6,
+      exposureCaps: {
+        Blend: { maxFraction: 0.4 },
+        Luma: { maxFraction: 0.3, maxAbsolute: '10000' },
+      },
+    }
+
+    const tBase = buildSimulationToken(base, 90, asOf)
+    const tA = buildSimulationToken(cappedA, 90, asOf)
+    const tAReordered = buildSimulationToken(cappedAReordered, 90, asOf)
+    const tB = buildSimulationToken(cappedB, 90, asOf)
+
+    expect(tA).toBe(tAReordered)
+    expect(tA).not.toBe(tBase)
+    expect(tA).not.toBe(tB)
+  })
+
+  it('simulateImmediate clamps rebalance moves when exposureCaps constrain the target protocol', async () => {
+    const uncapped = await simulateImmediate({
+      positions: [{ protocolName: 'Blend', currentValue: '50000' }],
+      availableProtocols: [protocol('Blend', 5), protocol('Luma', 20)],
+      effectiveConfig: { strategyName: 'MAX_YIELD' },
+      thresholds: { minimumImprovement: 0.5, maxGasPercent: 0.1 },
+      riskScores: {},
+      asOf: d('2026-01-10'),
+    })
+    expect(uncapped.action).toBe('rebalance')
+    expect(uncapped.moves).toEqual([{ toProtocol: 'Luma', fraction: 1 }])
+
+    const capped = await simulateImmediate({
+      positions: [{ protocolName: 'Blend', currentValue: '50000' }],
+      availableProtocols: [protocol('Blend', 5), protocol('Luma', 20)],
+      effectiveConfig: {
+        strategyName: 'MAX_YIELD',
+        exposureCaps: { Luma: { maxFraction: 0.4 } },
+      },
+      thresholds: { minimumImprovement: 0.5, maxGasPercent: 0.1 },
+      riskScores: {},
+      asOf: d('2026-01-10'),
+    })
+    expect(capped.action).toBe('rebalance')
+    expect(capped.targetProtocol).toBe('Luma')
+    expect(capped.moves).toEqual([{ toProtocol: 'Luma', fraction: 0.4 }])
   })
 })

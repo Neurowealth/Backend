@@ -554,8 +554,10 @@ export async function mirrorLinkedTransaction(
   payload: OutboxPayload,
   outcome: { txHash?: string; status: 'CONFIRMED' | 'FAILED' | 'CANCELLED' }
 ): Promise<void> {
-  // Protection fund payouts have no Transaction row but need balance/claim
-  // updates on confirmed delivery (#651).
+  // Protection fund payouts have no Transaction row but need a claim status
+  // update on confirmed delivery (#651). The balance is debited exactly once
+  // inside executePayout's transaction, when the claim is queued — debiting
+  // here again would double-charge the fund on every confirmation.
   if (payload.method === 'protection_fund_payout') {
     if (outcome.status === 'CONFIRMED') {
       // Exactly once per claim (#824): the claim's move to PAID is the
@@ -582,6 +584,19 @@ export async function mirrorLinkedTransaction(
     }
     return
   }
+
+  // Treasury sweeps have no Transaction row; update the TreasurySweep row
+  // so operators can distinguish moved sweeps from failed ones (#945).
+  if (payload.method === 'treasury_sweep') {
+    await db.treasurySweep.updateMany({
+      where: { id: payload.sweepId },
+      data: {
+        status: outcome.status === 'CONFIRMED' ? 'CONFIRMED' : 'FAILED',
+      },
+    })
+    return
+  }
+
   // Some payload kinds have no linked Transaction row; nothing to mirror.
   if (!('transactionId' in payload)) return
   // updateMany (not update) so a missing row is a silent no-op, not a throw.

@@ -22,7 +22,9 @@ export const usProfile: TaxProfile = {
   displayName: 'United States',
   taxYearFor,
   holdingPeriod: {
-    longTermThresholdDays: 366,
+    // "More than one year": exactly 12 calendar months is still short-term.
+    longTermThresholdMonths: 12,
+    longTermThresholdInclusive: false,
     longTermEffect: { kind: 'RATE_SPLIT' },
   },
   lossMatching: {

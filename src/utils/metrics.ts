@@ -124,6 +124,19 @@ export const mailWebhookRejectionsTotal = new client.Counter({
   registers: [register],
 })
 
+export const loggerBootstrapFallbacksTotal = new client.Counter({
+  name: 'logger_bootstrap_fallbacks_total',
+  help: 'Number of logger bootstrap events that fell back to console-only output',
+  labelNames: ['reason'] as const,
+  registers: [register],
+})
+
+export const loggerDegraded = new client.Gauge({
+  name: 'logger_degraded',
+  help: '1 when file logging is degraded and the process is using console-only logging',
+  registers: [register],
+})
+
 export const outboundNotificationDlqSize = new client.Gauge({
   name: 'outbound_notification_dlq_size',
   help: 'Current number of outbound notifications in the dead-letter queue',
@@ -465,6 +478,18 @@ export const rateLimitHitsTotal = new client.Counter({
   registers: [register],
 })
 
+export const rateLimitRequestsTotal = new client.Counter({
+  name: 'rate_limit_requests_total',
+  help: 'Rate-limited requests by route group, limiter tier, principal type and outcome',
+  labelNames: [
+    'route_group',
+    'limiter_type',
+    'principal_type',
+    'outcome',
+  ] as const,
+  registers: [register],
+})
+
 export const authFailuresTotal = new client.Counter({
   name: 'auth_failures_total',
   help: 'Total number of authentication failures',
@@ -721,6 +746,20 @@ export function recordRateLimitHit(
     route_group: routeGroup,
     limiter_type: limiterType,
     principal_type: principalType,
+  })
+}
+
+export function recordRateLimitRequest(
+  routeGroup: string,
+  limiterType: string,
+  principalType: string,
+  outcome: 'allowed' | 'blocked'
+): void {
+  rateLimitRequestsTotal.inc({
+    route_group: routeGroup,
+    limiter_type: limiterType,
+    principal_type: principalType,
+    outcome,
   })
 }
 
@@ -1152,7 +1191,7 @@ export function recordAssistantToolCall(
 }
 
 export function recordAssistantFallback(
-  reason: 'model_error' | 'budget_exceeded' | 'schema_error'
+  reason: 'model_error' | 'budget_exceeded' | 'schema_error' | 'flag_disabled'
 ): void {
   assistantFallbackTotal.inc({ reason })
 }

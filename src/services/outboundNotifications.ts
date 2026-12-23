@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto'
 import db from '../db'
 import { logger } from '../utils/logger'
 import {
@@ -118,12 +119,28 @@ async function deliver(notification: NotificationRecord): Promise<string> {
   )
 }
 
-function retryDelayMs(attempt: number): number {
-  const ceiling = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** (attempt - 1))
-  return Math.floor(Math.random() * ceiling)
+export type RandomIntFn = (min: number, max: number) => number
+
+function defaultRandomInt(min: number, max: number): number {
+  return randomInt(min, max)
 }
 
-export async function dispatchOutboundNotifications(): Promise<void> {
+export function retryDelayMs(
+  attempt: number,
+  rng: RandomIntFn = defaultRandomInt
+): number {
+  const ceiling = Math.max(
+    1,
+    Math.floor(Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** (attempt - 1)))
+  )
+  // randomInt upper bound is exclusive; [0, ceiling)
+  return rng(0, ceiling)
+}
+
+export async function dispatchOutboundNotifications(options?: {
+  rng?: RandomIntFn
+}): Promise<void> {
+  const rng = options?.rng ?? defaultRandomInt
   const model = (db as any).outboundNotification
   const now = new Date()
 
@@ -168,13 +185,20 @@ export async function dispatchOutboundNotifications(): Promise<void> {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const dead = attempt >= MAX_ATTEMPTS
+      const delayMs = retryDelayMs(attempt, rng)
       await model.update({
         where: { id: notification.id },
         data: {
           status: dead ? 'DEAD' : 'RETRYING',
           lastError: message,
-          nextAttemptAt: new Date(Date.now() + retryDelayMs(attempt)),
+          nextAttemptAt: new Date(Date.now() + delayMs),
         },
+      })
+      logger.info('[Notifications] Scheduled retry', {
+        notificationId: notification.id,
+        channel: notification.channel,
+        attempt,
+        delayMs,
       })
       outboundNotificationAttempts.inc({
         channel: notification.channel,

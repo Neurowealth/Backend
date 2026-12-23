@@ -17,6 +17,12 @@ process.env.HEALTH_CHECK_TIMEOUT_MS = '300'
 import request from 'supertest'
 import express from 'express'
 import healthRouter from '../../../src/routes/health'
+import {
+  getReadiness,
+  markNotReady,
+  markReady,
+  validateStellarNetworkReady,
+} from '../../../src/config/readiness'
 import { register } from '../../../src/utils/metrics'
 
 const app = express()
@@ -306,6 +312,13 @@ describe('GET /health/deep', () => {
 })
 
 describe('GET /health/ready', () => {
+  afterEach(() => {
+    markNotReady('database')
+    markNotReady('eventListener')
+    markNotReady('agentLoop')
+    markNotReady('stellarNetwork')
+  })
+
   it('returns 503 with subsystem state until startup dependencies are ready', async () => {
     const res = await request(app).get('/health/ready')
 
@@ -319,5 +332,33 @@ describe('GET /health/ready', () => {
         agentLoop: expect.any(Boolean),
       })
     )
+  })
+
+  it('returns 200 when all four subsystems are marked ready (#892)', async () => {
+    validateStellarNetworkReady()
+    markReady('database')
+    markReady('eventListener')
+    markReady('agentLoop')
+
+    expect(getReadiness()).toEqual({
+      ready: true,
+      subsystems: {
+        stellarNetwork: true,
+        database: true,
+        eventListener: true,
+        agentLoop: true,
+      },
+    })
+
+    const res = await request(app).get('/health/ready')
+
+    expect(res.status).toBe(200)
+    expect(res.body.ready).toBe(true)
+    expect(res.body.subsystems).toEqual({
+      stellarNetwork: true,
+      database: true,
+      eventListener: true,
+      agentLoop: true,
+    })
   })
 })

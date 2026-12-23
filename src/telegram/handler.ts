@@ -259,7 +259,7 @@ export async function handleTelegramMessage(
       }
     }
 
-    const code = createLinkCode(normalizedChatId)
+    const code = await createLinkCode(normalizedChatId)
     return formatLinkInstructions(code)
   }
 

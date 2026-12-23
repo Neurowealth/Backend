@@ -123,6 +123,19 @@ export interface DailyPortfolioSnapshot {
   date: Date
   /** Sector name -> value. Absent sector = not held that day, not "unknown". */
   values: Record<string, number>
+  /** Sector name -> epoch ms of the snapshot that produced `values[sector]`. */
+  markedAt: Record<string, number>
+}
+
+/**
+ * A confirmed external cash flow into (+) or out of (-) one sector: a DEPOSIT
+ * or WITHDRAWAL, never yield. Attribution subtracts these from the value
+ * change so a deposit is not reported as a return (#922).
+ */
+export interface PortfolioSectorFlow {
+  occurredAt: Date
+  sector: string
+  amount: number
 }
 
 /**
@@ -167,7 +180,11 @@ export function buildDailyPortfolioSectorSeries(
   const series: DailyPortfolioSnapshot[] = []
   for (let i = 0; i < dayCount; i++) {
     const day = startDay + i * MS_PER_DAY
-    series.push({ date: new Date(day), values: valueByDay.get(day) ?? {} })
+    series.push({
+      date: new Date(day),
+      values: valueByDay.get(day) ?? {},
+      markedAt: latestSeenByDay.get(day) ?? {},
+    })
   }
   return series
 }
@@ -450,6 +467,8 @@ function emptyResult(
 export interface AttributionInput {
   /** Raw per-position value rows, any order (job supplies YieldSnapshot joined to Position.protocolName). */
   portfolioRows: PortfolioSectorRow[]
+  /** Confirmed DEPOSIT (+) / WITHDRAWAL (-) flows per sector, any order. */
+  portfolioFlows?: PortfolioSectorFlow[]
   /**
    * Raw, possibly gappy protocol rate observations forming the benchmark
    * universe — already filtered to the configured protocol subset, or every
@@ -494,6 +513,14 @@ export function computeAttribution(input: AttributionInput): AttributionResult {
     return emptyResult(input.windowDays, input.benchmarkVersion)
   }
 
+  const flowsBySector = new Map<string, { at: number; amount: number }[]>()
+  for (const f of input.portfolioFlows ?? []) {
+    if (!Number.isFinite(f.amount) || f.amount === 0) continue
+    const list = flowsBySector.get(f.sector) ?? []
+    list.push({ at: f.occurredAt.getTime(), amount: f.amount })
+    flowsBySector.set(f.sector, list)
+  }
+
   const linkedInputs: LinkedPeriodInput[] = []
 
   // Per-sector rollups, accumulated alongside the periods.
@@ -510,12 +537,35 @@ export function computeAttribution(input: AttributionInput): AttributionResult {
   for (let t = 1; t < portfolioSeries.length; t++) {
     const prevValues = portfolioSeries[t - 1].values
     const currValues = portfolioSeries[t].values
+    const prevMarks = portfolioSeries[t - 1].markedAt
+    const currMarks = portfolioSeries[t].markedAt
     // Market factor quoted at the START of the period, from the canonical
     // benchmark series (buildMarketFactorSeries, equal-weighted).
     const benchmarkDay = benchmarkSeries[t - 1]
 
-    const totalPortfolioStart = Object.values(prevValues).reduce(
-      (s, v) => s + v,
+    // Modified Dietz (#922): each sector's return is
+    //   (end - start - F) / (start + sum(w_k * F_k))
+    // where F is the period's net external flow and w_k the fraction of the
+    // period remaining after flow k. Weights use the same flow-adjusted
+    // capital, so sum(w_p,i * r_p,i) is the portfolio-level Modified Dietz
+    // return. A sector with no starting value still contributes nothing.
+    const sectorFlows = new Map<string, { net: number; capital: number }>()
+    for (const [sector, startValue] of Object.entries(prevValues)) {
+      if (!(startValue > 0)) continue
+      const periodStart = prevMarks[sector]
+      const periodEnd = currMarks[sector] ?? periodStart + MS_PER_DAY
+      let net = 0
+      let weighted = 0
+      for (const f of flowsBySector.get(sector) ?? []) {
+        if (f.at <= periodStart || f.at > periodEnd) continue
+        const w = (periodEnd - f.at) / (periodEnd - periodStart)
+        net += f.amount
+        weighted += w * f.amount
+      }
+      sectorFlows.set(sector, { net, capital: startValue + weighted })
+    }
+    const totalPortfolioStart = Array.from(sectorFlows.values()).reduce(
+      (s, f) => s + (f.capital > 0 ? f.capital : 0),
       0
     )
     // No benchmark data at all this day: nothing to compare against. Skip the
@@ -531,10 +581,14 @@ export function computeAttribution(input: AttributionInput): AttributionResult {
     for (const sector of sectorNames) {
       const startValue = prevValues[sector] ?? 0
       const endValue = currValues[sector] ?? 0
+      const flow = sectorFlows.get(sector)
+      const capital = flow && flow.capital > 0 ? flow.capital : 0
       const portfolioWeight =
-        totalPortfolioStart > 0 ? startValue / totalPortfolioStart : 0
+        totalPortfolioStart > 0 ? capital / totalPortfolioStart : 0
       const portfolioReturn =
-        startValue > 0 ? (endValue - startValue) / startValue : null
+        flow && capital > 0
+          ? (endValue - startValue - flow.net) / capital
+          : null
 
       const benchmarkSector = benchmarkDay.sectors.find(
         (s) => s.name === sector

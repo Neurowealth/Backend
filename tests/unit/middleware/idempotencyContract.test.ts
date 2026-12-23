@@ -21,6 +21,8 @@ jest.mock('../../../src/db', () => ({
     idempotencyRecord: {
       findUnique: jest.fn(),
       upsert: jest.fn(),
+      create: jest.fn(),
+      updateMany: jest.fn(),
     },
   },
 }))
@@ -71,6 +73,10 @@ describe('Idempotency consumer contract (docs/IDEMPOTENCY.md)', () => {
     ;(getRedisClient as jest.Mock).mockReturnValue(redis)
     ;(db.idempotencyRecord.findUnique as jest.Mock).mockResolvedValue(null)
     ;(db.idempotencyRecord.upsert as jest.Mock).mockResolvedValue({})
+    ;(db.idempotencyRecord.create as jest.Mock).mockResolvedValue({})
+    ;(db.idempotencyRecord.updateMany as jest.Mock).mockResolvedValue({
+      count: 0,
+    })
   })
 
   it('first request, no key, non-required route: handler runs, nothing cached', async () => {
@@ -217,6 +223,9 @@ describe('Idempotency consumer contract (docs/IDEMPOTENCY.md)', () => {
     ;(db.idempotencyRecord.findUnique as jest.Mock).mockRejectedValue(
       new Error('db unavailable')
     )
+    ;(db.idempotencyRecord.create as jest.Mock).mockRejectedValue(
+      new Error('db unavailable')
+    )
     const res = freshRes()
     const next = jest.fn() as NextFunction
     await idempotent({ required: true, failClosed: true })(
@@ -227,6 +236,36 @@ describe('Idempotency consumer contract (docs/IDEMPOTENCY.md)', () => {
     expect(res.status).toHaveBeenCalledWith(503)
     expect(res.json).toHaveBeenCalledWith({
       error: 'Idempotency store unavailable',
+    })
+    expect(next).not.toHaveBeenCalled()
+  })
+
+  it('no Redis, healthy DB, required route: handler runs (DB lock)', async () => {
+    const req = freshReq()
+    ;(getRedisClient as jest.Mock).mockReturnValue(null)
+    const res = freshRes()
+    const next = jest.fn() as NextFunction
+    await idempotent({ required: true, failClosed: true })(
+      req as Request,
+      res as Response,
+      next
+    )
+    expect(next).toHaveBeenCalled()
+    expect(res.status).not.toHaveBeenCalled()
+  })
+
+  it('no Redis, second request while first is in-flight: 409', async () => {
+    const req = freshReq()
+    ;(getRedisClient as jest.Mock).mockReturnValue(null)
+    ;(db.idempotencyRecord.create as jest.Mock).mockRejectedValue(
+      Object.assign(new Error('unique'), { code: 'P2002' })
+    )
+    const res = freshRes()
+    const next = jest.fn() as NextFunction
+    await idempotent()(req as Request, res as Response, next)
+    expect(res.status).toHaveBeenCalledWith(409)
+    expect(res.json).toHaveBeenCalledWith({
+      error: 'idempotency_request_in_flight',
     })
     expect(next).not.toHaveBeenCalled()
   })

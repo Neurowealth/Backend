@@ -10,7 +10,7 @@
  *
  * ─── AMOUNT MATH ─────────────────────────────────────────────────────────────
  *
- * The old model did `parseInt(amount) / 1e18`, an ERC-20 wei assumption that
+ * The old model did `parseInt(amount, 10) / 1e18`, an ERC-20 wei assumption that
  * does not match this platform's Decimal(36,18) token amounts. Here the move
  * amount is always a Decimal string divided by the ASSET'S REAL decimals
  * (`amount / 10^assetDecimals`) to get human units, then multiplied by the

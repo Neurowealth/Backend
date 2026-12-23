@@ -2,7 +2,11 @@ import { type Request, type Response, type NextFunction } from 'express'
 import rateLimit, { type RateLimitRequestHandler } from 'express-rate-limit'
 import { resolveRateLimitStore } from './rateLimitStore'
 import { config } from '../config/env'
-import { recordRateLimitHit, updateRateLimitViolations } from '../utils/metrics'
+import {
+  recordRateLimitHit,
+  recordRateLimitRequest,
+  updateRateLimitViolations,
+} from '../utils/metrics'
 import { logger } from '../utils/logger'
 import db from '../db'
 import crypto from 'node:crypto'
@@ -112,10 +116,15 @@ export function resolvePrincipal(req: Request): Principal {
   if (auth?.startsWith('Bearer ')) {
     const token = auth.slice('Bearer '.length).trim()
 
-    // API keys are self-describing: nwk_<keyId>_<secret>.
+    // API keys are self-describing (nwk_<keyId>_<secret>), but the key id in
+    // the header is NOT proof of anything: an anonymous client can invent an
+    // unlimited number of ids. Only use a key bucket after the limiter or auth
+    // middleware has verified the presented token (issue #911).
     if (token.startsWith('nwk_')) {
-      const keyId = token.split('_')[1]
-      if (keyId) return { type: 'api_key', key: `api_key:${keyId}` }
+      const verifiedKeyId = req.rateLimitApiKeyId ?? req.apiKeyId
+      if (verifiedKeyId) {
+        return { type: 'api_key', key: `api_key:${verifiedKeyId}` }
+      }
     }
 
     // Only a session the auth middleware has already resolved counts as a user.
@@ -179,6 +188,12 @@ function handleRateLimitExceeded(
   const principal = resolvePrincipal(req)
 
   recordRateLimitHit(routeGroup, options.limiterType, principal.type)
+  recordRateLimitRequest(
+    routeGroup,
+    options.limiterType,
+    principal.type,
+    'blocked'
+  )
 
   // Keep a gauge of the last known blocked-pending count per group so an alert
   // can fire on "requests are being blocked right now" rather than only on
@@ -282,10 +297,18 @@ export interface BuildRateLimiterOptions {
  *   Retry-After                                               (seconds until reset, 429 only)
  */
 // In-memory allowlist/cache for API key rate limits to eliminate query amplification (#691)
-const keyRateLimitCache = new Map<
-  string,
-  { limit: number | null; expiresAt: number }
->()
+interface VerifiedRateLimitKey {
+  keyId: string
+  rateLimitPerMin: number | null
+}
+
+interface KeyRateLimitCacheEntry {
+  valid: boolean
+  limit: number | null
+  expiresAt: number
+}
+
+const keyRateLimitCache = new Map<string, KeyRateLimitCacheEntry>()
 const failedKeyLookupCounter = new Map<
   string,
   { count: number; resetAt: number }
@@ -294,24 +317,53 @@ const failedKeyLookupCounter = new Map<
 const CACHE_TTL_MS = 60_000 // 1 minute
 const MAX_FAILED_LOOKUPS = 5
 
-export async function getCachedApiKeyRateLimit(
-  token: string
-): Promise<number | null> {
+interface ParsedNwkToken {
+  keyId: string
+  tokenPrefix: string
+}
+
+function parseRateLimitNwkToken(token: string): ParsedNwkToken | null {
+  if (!token.startsWith('nwk_')) return null
   const parts = token.split('_')
+  if (parts.length < 3) return null
   const keyId = parts[1]
-  // Fast validation: keyId must be alphanumeric of reasonable length
-  if (!keyId || !/^[a-zA-Z0-9_-]{8,64}$/.test(keyId) || parts.length < 3) {
+  const secret = parts.slice(2).join('_')
+  if (!keyId || !secret || !/^[a-zA-Z0-9_-]{1,128}$/.test(keyId)) {
     return null
   }
+  const tokenPrefix =
+    'sha256:' + crypto.createHash('sha256').update(token).digest('hex')
+  return { keyId, tokenPrefix }
+}
 
+/**
+ * Verify a user API key for rate-limit attribution using the deterministic
+ * tokenPrefix lookup. A row only exists for the exact full token (SHA-256
+ * prefix), so an attacker who knows/guesses a key id but not its secret
+ * cannot be attributed that key's bucket or quota. Expired/revoked/inactive
+ * keys are treated as anonymous instead of receiving a private bucket.
+ *
+ * Cache entries are keyed by `<keyId>:<tokenPrefix>`, never by key id alone,
+ * so a bad-secret probe cannot poison the cache entry for the real token.
+ */
+async function verifyUserApiKeyForRateLimit(
+  token: string
+): Promise<VerifiedRateLimitKey | null> {
+  const parsed = parseRateLimitNwkToken(token)
+  if (!parsed) return null
+
+  const cacheKey = `${parsed.keyId}:${parsed.tokenPrefix}`
   const now = Date.now()
-  const cached = keyRateLimitCache.get(keyId)
+  const cached = keyRateLimitCache.get(cacheKey)
   if (cached && cached.expiresAt > now) {
-    return cached.limit
+    if (!cached.valid) return null
+    return { keyId: parsed.keyId, rateLimitPerMin: cached.limit }
   }
 
-  // Rate limit failed lookups for non-existent keys (prevent amplification)
-  const lookupTracker = failedKeyLookupCounter.get(keyId)
+  // Rate limit repeated invalid lookups for the same token (prevent
+  // amplification). Keyed per-token-prefix so probes cannot throttle the real
+  // key's verification path.
+  const lookupTracker = failedKeyLookupCounter.get(cacheKey)
   if (
     lookupTracker &&
     lookupTracker.resetAt > now &&
@@ -319,9 +371,6 @@ export async function getCachedApiKeyRateLimit(
   ) {
     return null
   }
-
-  const tokenPrefix =
-    'sha256:' + crypto.createHash('sha256').update(token).digest('hex')
 
   try {
     const key = await (
@@ -333,40 +382,82 @@ export async function getCachedApiKeyRateLimit(
         }
       }
     ).userApiKey.findFirst({
-      where: { id: keyId, tokenPrefix, revokedAt: null },
+      where: {
+        id: parsed.keyId,
+        tokenPrefix: parsed.tokenPrefix,
+        revokedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date(now) } }],
+      },
       select: { rateLimitPerMin: true },
     })
 
-    const limit = key?.rateLimitPerMin ?? null
-    keyRateLimitCache.set(keyId, { limit, expiresAt: now + CACHE_TTL_MS })
+    const valid = Boolean(key)
+    const limit = valid ? (key!.rateLimitPerMin ?? null) : null
 
+    keyRateLimitCache.set(cacheKey, {
+      valid,
+      limit,
+      expiresAt: now + CACHE_TTL_MS,
+    })
     if (keyRateLimitCache.size > 2000) {
       const oldestKeys = Array.from(keyRateLimitCache.keys()).slice(0, 500)
       for (const k of oldestKeys) keyRateLimitCache.delete(k)
     }
 
-    if (!key) {
-      const currentFail = failedKeyLookupCounter.get(keyId)
+    if (!valid) {
+      const currentFail = failedKeyLookupCounter.get(cacheKey)
       if (currentFail && currentFail.resetAt > now) {
         currentFail.count += 1
       } else {
-        failedKeyLookupCounter.set(keyId, {
+        failedKeyLookupCounter.set(cacheKey, {
           count: 1,
           resetAt: now + CACHE_TTL_MS,
         })
       }
+      return null
     }
 
-    return limit
-  } catch {
+    return { keyId: parsed.keyId, rateLimitPerMin: limit }
+  } catch (error) {
+    logger.warn('[RateLimit] API key verification failed', {
+      error: error instanceof Error ? error.message : String(error),
+    })
     return null
   }
+}
+
+/**
+ * Mark a request with the verified key id before choose/quota callbacks run.
+ * Unverified or malformed nwk_ tokens deliberately leave this unset so
+ * resolvePrincipal falls back to the strict per-IP anonymous bucket.
+ */
+async function verifyRequestRateLimitKey(req: Request): Promise<void> {
+  if (req.rateLimitApiKeyLookupDone) return
+  req.rateLimitApiKeyLookupDone = true
+
+  const auth = req.header('Authorization')
+  if (!auth?.startsWith('Bearer ')) return
+  const token = auth.slice('Bearer '.length).trim()
+  if (!token.startsWith('nwk_')) return
+
+  const verified = await verifyUserApiKeyForRateLimit(token)
+  if (verified) {
+    req.rateLimitApiKeyId = verified.keyId
+  }
+}
+
+export async function getCachedApiKeyRateLimit(
+  token: string
+): Promise<number | null> {
+  const verified = await verifyUserApiKeyForRateLimit(token)
+  return verified?.rateLimitPerMin ?? null
 }
 
 export function buildRateLimiter(
   opts: BuildRateLimiterOptions
 ): TaggedRateLimiter {
   const usePrincipal = opts.keyByPrincipal !== false
+  const skippedRequests = new WeakSet<Request>()
 
   /**
    * Per-API-key override. Kept as the `max` callback (not the key) so the
@@ -386,11 +477,20 @@ export function buildRateLimiter(
     // MemoryStore only under NODE_ENV=test (and when Redis is unconfigured).
     store: resolveRateLimitStore(opts.limiterType),
     ...(usePrincipal && {
-      keyGenerator: (req: Request) => resolvePrincipal(req).key,
+      keyGenerator: async (req: Request) => {
+        await verifyRequestRateLimitKey(req)
+        return resolvePrincipal(req).key
+      },
     }),
     standardHeaders: true,
     legacyHeaders: false,
-    skip: opts.skip,
+    skip: opts.skip
+      ? (req: Request) => {
+          const skipped = opts.skip!(req)
+          if (skipped) skippedRequests.add(req)
+          return skipped
+        }
+      : undefined,
     message: {
       error: opts.message ?? 'Too many requests. Please try again later.',
     },
@@ -404,6 +504,14 @@ export function buildRateLimiter(
 
   return tagLimiter((req: Request, res: Response, next: NextFunction): void => {
     limiter(req, res, () => {
+      if (!skippedRequests.has(req)) {
+        recordRateLimitRequest(
+          getRouteGroup(req.path),
+          opts.limiterType,
+          resolvePrincipal(req).type,
+          'allowed'
+        )
+      }
       applyPolicyHeader(req, res, { max: opts.max, windowMs: opts.windowMs })
       next()
     })
@@ -444,6 +552,7 @@ export const rateLimiter = buildRateLimiter({
 export const tieredRateLimiter = (() => {
   const { windowMs, max: anonymousMax } = config.security.anonymousRateLimit
   const { max: authenticatedMax } = config.security.authenticatedRateLimit
+  const skippedRequests = new WeakSet<Request>()
 
   const limiter: RateLimitRequestHandler = rateLimit({
     windowMs,
@@ -459,10 +568,17 @@ export const tieredRateLimiter = (() => {
       const principal = resolvePrincipal(req)
       return principal.type === 'anonymous' ? anonymousMax : authenticatedMax
     },
-    keyGenerator: (req: Request) => resolvePrincipal(req).key,
+    keyGenerator: async (req: Request) => {
+      await verifyRequestRateLimitKey(req)
+      return resolvePrincipal(req).key
+    },
     standardHeaders: true,
     legacyHeaders: false,
-    skip: isTrusted,
+    skip: (req: Request) => {
+      const skipped = isTrusted(req)
+      if (skipped) skippedRequests.add(req)
+      return skipped
+    },
     message: { error: 'Too many requests. Please try again later.' },
     handler: (req: any, res: any) =>
       handleRateLimitExceeded(req, res, {
@@ -474,6 +590,14 @@ export const tieredRateLimiter = (() => {
 
   return tagLimiter((req: Request, res: Response, next: NextFunction): void => {
     limiter(req, res, () => {
+      if (!skippedRequests.has(req)) {
+        recordRateLimitRequest(
+          getRouteGroup(req.path),
+          'tiered',
+          resolvePrincipal(req).type,
+          'allowed'
+        )
+      }
       applyPolicyHeader(req, res, {
         max: anonymousMax,
         windowMs: config.security.anonymousRateLimit.windowMs,

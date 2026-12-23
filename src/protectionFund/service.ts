@@ -12,9 +12,52 @@ import { db } from '../db'
 import { config } from '../config/env'
 import { logger } from '../utils/logger'
 import { enqueueOutboxOp } from '../outbox/service'
-import { appendAuditBlock } from '../audit/chain'
+import {
+  aggregatePayloadHash,
+  appendAuditBlock,
+  GENESIS_AUDIT_HASH,
+  type AuditBlockType,
+} from '../audit/chain'
 
 type Db = typeof db | Prisma.TransactionClient
+
+/**
+ * appendAuditBlock is pure — it hashes a block but never writes it. Anchor the
+ * resulting block on the real audit chain, on the same client as the business
+ * write so a failure rolls both back (see src/jobs/dataRetention.ts).
+ */
+async function recordAuditBlock(
+  database: Db,
+  blockType: AuditBlockType,
+  payloads: unknown[]
+): Promise<void> {
+  const payloadHash = aggregatePayloadHash(payloads)
+  const latest = await database.auditBlock.findFirst({
+    orderBy: { height: 'desc' },
+    select: { hash: true, height: true },
+  })
+
+  const block = appendAuditBlock({
+    height: (latest?.height ?? 0) + 1,
+    prevHash: latest?.hash ?? GENESIS_AUDIT_HASH,
+    payloadHash,
+    blockType,
+    createdAt: new Date(),
+    payloads,
+  })
+
+  await database.auditBlock.create({
+    data: {
+      height: block.height,
+      prevHash: block.prevHash,
+      hash: block.hash,
+      blockType: block.blockType,
+      payloadCount: block.payloadCount,
+      payloadHash: block.payloadHash,
+      createdAt: block.createdAt,
+    },
+  })
+}
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -43,7 +86,7 @@ export interface ClaimResult {
   netLoss: number
   payoutAmount: number
   coverageType: 'FULL' | 'PRORATED' | 'ZERO'
-  status: 'PENDING' | 'PAID' | 'REJECTED'
+  status: 'PENDING' | 'PAYOUT_QUEUED' | 'PAID' | 'REJECTED'
 }
 
 // ─── Coverage Terms ─────────────────────────────────────────────────────────
@@ -104,20 +147,13 @@ export async function recordContribution(
     },
   })
 
-  await appendAuditBlock({
-    height: 0,
-    prevHash: 'sha256:0',
-    payloadHash: 'sha256:0',
-    blockType: 'ADMIN_BATCH',
-    createdAt: new Date(),
-    payloads: [
-      {
-        type: 'PROTECTION_FUND_CONTRIBUTION',
-        contributionId: contribution.id,
-        amount: input.amount,
-      },
-    ],
-  })
+  await recordAuditBlock(database, 'ADMIN_BATCH', [
+    {
+      type: 'PROTECTION_FUND_CONTRIBUTION',
+      contributionId: contribution.id,
+      amount: input.amount,
+    },
+  ])
 
   return contribution
 }
@@ -142,25 +178,18 @@ export async function declareCoverageEvent(input: DeclareEventInput) {
       totalPlatformExposure: new Prisma.Decimal(input.totalPlatformExposure),
       declaredBy: input.declaredBy,
       status: 'PENDING_REVIEW',
-      coverageTerms: terms as any,
+      coverageTerms: terms as unknown as Prisma.InputJsonValue,
       description: input.description,
     },
   })
 
-  await appendAuditBlock({
-    height: 0,
-    prevHash: 'sha256:0',
-    payloadHash: 'sha256:0',
-    blockType: 'ADMIN_BATCH',
-    createdAt: new Date(),
-    payloads: [
-      {
-        type: 'COVERAGE_EVENT_DECLARED',
-        eventId: event.id,
-        protocol: input.protocolName,
-      },
-    ],
-  })
+  await recordAuditBlock(db, 'ADMIN_BATCH', [
+    {
+      type: 'COVERAGE_EVENT_DECLARED',
+      eventId: event.id,
+      protocol: input.protocolName,
+    },
+  ])
 
   return event
 }
@@ -174,6 +203,12 @@ export async function reviewCoverageEvent(
   if (!event) throw new Error('Coverage event not found')
   if (event.status !== 'PENDING_REVIEW')
     throw new Error(`Event is not pending review (status: ${event.status})`)
+  // #758 — dual-review: the admin who declared the event cannot review it.
+  // The route maps this to 403.
+  if (event.declaredBy === reviewedBy)
+    throw new Error(
+      'Reviewer must be a different admin than the declarer'
+    )
 
   const updated = await db.coverageEvent.update({
     where: { id: eventId },
@@ -208,54 +243,81 @@ export async function computeClaimsForEvent(eventId: string) {
     include: { transactions: true },
   })
 
-  const claims: ClaimResult[] = []
-  const fundBalance = await getFundBalance()
-  let remainingFund = fundBalance.amount
+  // Serialize all allocations against this fund. The balance itself is not
+  // debited until an on-chain payout confirms, so PENDING claims are the
+  // reserve that prevents separately approved events from overcommitting it.
+  const claims = await db.$transaction(async (tx) => {
+    const assetSymbol = config.protectionFund.defaultAssetSymbol
+    await tx.$queryRaw`
+      SELECT id
+      FROM protection_fund_balances
+      WHERE "assetSymbol" = ${assetSymbol}
+      FOR UPDATE
+    `
 
-  for (const position of positions) {
-    const holdDuration = lossStart.getTime() - position.openedAt.getTime()
-    if (holdDuration < terms.minHoldDurationMs) continue
+    const [fundBalance, pendingClaims] = await Promise.all([
+      tx.protectionFundBalance.findUnique({
+        where: { assetSymbol },
+        select: { amount: true },
+      }),
+      tx.coverageClaim.aggregate({
+        where: { status: 'PENDING' },
+        _sum: { payoutAmount: true },
+      }),
+    ])
+    let remainingFund = new Prisma.Decimal(fundBalance?.amount ?? 0)
+      .minus(pendingClaims._sum.payoutAmount ?? 0)
+      .toNumber()
+    remainingFund = Math.max(0, remainingFund)
+    const computedClaims: ClaimResult[] = []
 
-    const loss = computePositionLoss(position, lossStart, lossEnd)
-    if (loss <= 0) continue
+    for (const position of positions) {
+      const holdDuration = lossStart.getTime() - position.openedAt.getTime()
+      if (holdDuration < terms.minHoldDurationMs) continue
 
-    const netLoss = loss
-    const cappedLoss = Math.min(netLoss, terms.perUserCoverageCap)
-    const payoutAmount = Math.min(cappedLoss, remainingFund)
-    const coverageType =
-      payoutAmount >= cappedLoss
-        ? 'FULL'
-        : payoutAmount > 0
-          ? 'PRORATED'
-          : 'ZERO'
+      const loss = computePositionLoss(position, lossStart, lossEnd)
+      if (loss <= 0) continue
 
-    const claim = await db.coverageClaim.create({
-      data: {
-        eventId,
+      const netLoss = loss
+      const cappedLoss = Math.min(netLoss, terms.perUserCoverageCap)
+      const payoutAmount = Math.min(cappedLoss, remainingFund)
+      const coverageType =
+        payoutAmount >= cappedLoss
+          ? 'FULL'
+          : payoutAmount > 0
+            ? 'PRORATED'
+            : 'ZERO'
+
+      const claim = await tx.coverageClaim.create({
+        data: {
+          eventId,
+          userId: position.userId,
+          positionId: position.id,
+          actualLoss: new Prisma.Decimal(loss),
+          netLoss: new Prisma.Decimal(netLoss),
+          payoutAmount: new Prisma.Decimal(payoutAmount),
+          coverageType,
+          status: payoutAmount > 0 ? 'PENDING' : 'REJECTED',
+        },
+      })
+
+      computedClaims.push({
+        claimId: claim.id,
         userId: position.userId,
         positionId: position.id,
-        actualLoss: new Prisma.Decimal(loss),
-        netLoss: new Prisma.Decimal(netLoss),
-        payoutAmount: new Prisma.Decimal(payoutAmount),
+        actualLoss: loss,
+        netLoss,
+        payoutAmount,
         coverageType,
-        status: payoutAmount > 0 ? 'PENDING' : 'REJECTED',
-      },
-    })
+        status: claim.status as 'PENDING' | 'PAID' | 'REJECTED',
+      })
 
-    claims.push({
-      claimId: claim.id,
-      userId: position.userId,
-      positionId: position.id,
-      actualLoss: loss,
-      netLoss,
-      payoutAmount,
-      coverageType,
-      status: claim.status as 'PENDING' | 'PAID' | 'REJECTED',
-    })
+      remainingFund -= payoutAmount
+      if (remainingFund <= 0) break
+    }
 
-    remainingFund -= payoutAmount
-    if (remainingFund <= 0) break
-  }
+    return computedClaims
+  })
 
   logger.info(
     `[ProtectionFund] Computed ${claims.length} claims for event ${eventId}`
@@ -268,24 +330,31 @@ function computePositionLoss(
   lossStart: Date,
   lossEnd: Date
 ): number {
-  const relevantTxs = position.transactions.filter((tx: any) => {
-    const txDate = new Date(tx.createdAt)
-    return txDate >= lossStart && txDate <= lossEnd
-  })
+  let basisAtStart = 0
+  let inWindowNet = 0
 
-  let totalDeposited = 0
-  let totalWithdrawn = 0
-  for (const tx of relevantTxs) {
-    if (tx.type === 'DEPOSIT' || tx.type === 'INBOUND_TRANSFER') {
-      totalDeposited += Number(tx.amount)
-    } else if (tx.type === 'WITHDRAWAL') {
-      totalWithdrawn += Number(tx.amount)
+  for (const tx of position.transactions) {
+    const txDate = new Date(tx.createdAt)
+    if (txDate > lossEnd) continue
+
+    const amount = Number(tx.amount)
+    const delta =
+      tx.type === 'DEPOSIT' || tx.type === 'INBOUND_TRANSFER'
+        ? amount
+        : tx.type === 'WITHDRAWAL'
+          ? -amount
+          : 0
+
+    if (txDate <= lossStart) {
+      basisAtStart += delta
+    } else {
+      inWindowNet += delta
     }
   }
 
-  const netDeposited = totalDeposited - totalWithdrawn
+  const netBasis = Math.max(0, basisAtStart + inWindowNet)
   const currentValue = Number(position.currentValue)
-  const loss = Math.max(0, netDeposited - currentValue)
+  const loss = Math.max(0, netBasis - currentValue)
 
   return loss
 }
@@ -331,30 +400,52 @@ export async function executePayout(claimId: string) {
     priority: 'CRITICAL',
   })
 
-  await db.coverageClaim.update({
-    where: { id: claimId },
-    data: { outboxOpId: outboxOp.id },
-  })
+    const assetSymbol = config.protectionFund.defaultAssetSymbol
+    // Guard the decrement on the balance itself: a fund that cannot cover the
+    // payout leaves the claim PENDING (the transaction rolls back) rather than
+    // going negative.
+    const debited = await tx.protectionFundBalance.updateMany({
+      where: { assetSymbol, amount: { gte: claim.payoutAmount } },
+      data: { amount: { decrement: claim.payoutAmount } },
+    })
+    if (debited.count !== 1) {
+      throw new Error(
+        `Insufficient protection fund balance for claim ${claimId}`
+      )
+    }
 
-  // Balance decrement happens in mirrorLinkedTransaction on confirmed delivery,
-  // not here, so the fund is never debited before the transfer actually lands.
+    const outboxOp = await enqueueOutboxOp(tx, {
+      userId: claim.userId,
+      kind: 'WITHDRAW',
+      actor: 'SYSTEM',
+      idempotencyKey: `PROTECTION_FUND_PAYOUT:${claimId}`,
+      payload: {
+        method: 'protection_fund_payout',
+        userId: claim.userId,
+        userAddress: user.walletAddress,
+        amount: Number(claim.payoutAmount),
+        assetSymbol,
+        claimId,
+        eventId: claim.eventId,
+      },
+      priority: 'CRITICAL',
+    })
 
-  await appendAuditBlock({
-    height: 0,
-    prevHash: 'sha256:0',
-    payloadHash: 'sha256:0',
-    blockType: 'TXN_BATCH',
-    createdAt: new Date(),
-    payloads: [
+    await tx.coverageClaim.update({
+      where: { id: claimId },
+      data: { outboxOpId: outboxOp.id },
+    })
+
+    await recordAuditBlock(tx, 'TXN_BATCH', [
       {
         type: 'PROTECTION_FUND_PAYOUT',
         claimId,
         amount: Number(claim.payoutAmount),
       },
-    ],
-  })
+    ])
 
-  return outboxOp
+    return outboxOp
+  })
 }
 
 // ─── Queries ────────────────────────────────────────────────────────────────
@@ -369,11 +460,7 @@ export async function getMyCoverage(userId: string) {
   const exposure = []
 
   for (const pos of positions) {
-    const openedTime = pos.openedAt
-      ? pos.openedAt.getTime()
-      : (pos as any).createdAt
-        ? new Date((pos as any).createdAt).getTime()
-        : Date.now()
+    const openedTime = pos.openedAt.getTime()
     const holdDuration = Date.now() - openedTime
     const eligible = holdDuration >= terms.minHoldDurationMs
 

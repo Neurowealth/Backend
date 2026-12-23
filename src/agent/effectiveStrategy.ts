@@ -172,7 +172,7 @@ export function stricterRiskCeiling(
  * a follow can only ever tighten a follower's concentration, mirroring the
  * risk-ceiling invariant.
  */
-function stricterExposureCaps(
+export function stricterExposureCaps(
   own: StrategyConfigShape['exposureCaps'],
   followed: StrategyConfigShape['exposureCaps']
 ): StrategyConfigShape['exposureCaps'] {
@@ -214,7 +214,7 @@ function stricterExposureCaps(
  * The stricter of two defaultMaxFraction values (#346). Lower caps more, so
  * the lower wins. Absent (undefined) means no default, losing to any present.
  */
-function stricterDefaultMaxFraction(
+export function stricterDefaultMaxFraction(
   a: number | undefined,
   b: number | undefined
 ): number | undefined {

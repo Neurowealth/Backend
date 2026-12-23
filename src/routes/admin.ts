@@ -43,8 +43,18 @@ import {
 } from '../config/featureFlags'
 import { messageDeliveryService } from '../messaging'
 import { config } from '../config/env'
-import { buildPaginationMeta } from '../utils/pagination'
+import {
+  buildPaginationMeta,
+  parseLimitOffsetParams,
+  parsePageParam,
+} from '../utils/pagination'
 import { adminAuditExportQuerySchema } from '../validators/admin-audit-export'
+import { adminDlqInspectQuerySchema } from '../validators/admin-dlq-validators'
+import { validateFiatLimitPolicyLimits } from '../validators/fiat-limit-policy-validators'
+import {
+  emergencySweepBodySchema,
+  emergencySweepIdempotencyKeySchema,
+} from '../validators/treasury-validators'
 import {
   startImpersonation,
   endImpersonation,
@@ -74,22 +84,44 @@ const HIGH_RISK_ADMIN_ACTIONS = new Set([
   'DLQ_REPLAY',
   'OUTBOX_CANCEL',
   'OUTBOX_FORCE_RETRY',
+  'TREASURY_EMERGENCY_SWEEP',
 ])
 
+type AuditClient = {
+  adminAuditLog: {
+    create: (args: unknown) => Promise<unknown>
+  }
+}
+
+class AuditPersistenceError extends Error {
+  constructor(action: string) {
+    super(`Failed to persist admin audit entry for ${action}`)
+    this.name = 'AuditPersistenceError'
+  }
+}
+
+/**
+ * Persist an admin audit row without ever rejecting.
+ *
+ * Callers that fire-and-forget can no longer produce an unhandled promise
+ * rejection when the audit store is unavailable (issue #910). High-risk
+ * mutations check the returned boolean and fail before committing/responding.
+ */
 async function auditLog(
   req: Request,
   res: Response,
   action: string,
   result: string,
-  details?: Record<string, any>
-): Promise<void> {
+  details?: Record<string, any>,
+  client: AuditClient = prisma as unknown as AuditClient
+): Promise<boolean> {
   const adminAuth = getAdminAuth(res)
   if (!adminAuth) {
     logger.error(
       '[Admin Audit] Missing valid admin identity [SECURITY ALERT]',
       { action }
     )
-    return
+    return false
   }
   const auditPayload = {
     adminIdentity: `${adminAuth.name} (${adminAuth.role})`,
@@ -106,49 +138,47 @@ async function auditLog(
 
   logger.info('[Admin Audit]', auditPayload)
 
-  if (adminAuth) {
+  try {
+    await client.adminAuditLog.create({
+      data: {
+        adminKeyId: adminAuth.id,
+        adminName: adminAuth.name,
+        adminRole: adminAuth.role,
+        action,
+        target: req.originalUrl || req.path,
+        result,
+        details,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent') || null,
+        method: req.method,
+        path: req.originalUrl || req.path,
+      },
+    })
+    return true
+  } catch (error: unknown) {
     const isHighRisk = HIGH_RISK_ADMIN_ACTIONS.has(action)
-    try {
-      const createPromise = prisma.adminAuditLog.create({
-        data: {
-          adminKeyId: adminAuth.id,
-          adminName: adminAuth.name,
-          adminRole: adminAuth.role,
-          action,
-          target: req.originalUrl || req.path,
-          result,
-          details,
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent') || null,
-          method: req.method,
-          path: req.originalUrl || req.path,
-        },
-      })
-
-      if (isHighRisk) {
-        // High-risk mutations MUST await persistence to ensure an unbroken audit trail (#690)
-        await createPromise
-      } else {
-        createPromise.catch((error: unknown) => {
-          logger.error('[Admin Audit] Failed to persist audit entry [ALERT]', {
-            error: error instanceof Error ? error.message : String(error),
-            action,
-            alert: true,
-          })
-        })
+    logger.error(
+      isHighRisk
+        ? '[Admin Audit] CRITICAL: Failed to persist high-risk audit entry [SECURITY ALERT]'
+        : '[Admin Audit] Failed to persist audit entry [ALERT]',
+      {
+        error: error instanceof Error ? error.message : String(error),
+        action,
+        alert: true,
       }
-    } catch (error: unknown) {
-      logger.error(
-        '[Admin Audit] CRITICAL: Failed to persist high-risk audit entry [SECURITY ALERT]',
-        {
-          error: error instanceof Error ? error.message : String(error),
-          action,
-          alert: true,
-        }
-      )
-      throw error // Fail closed for high-risk operations
-    }
+    )
+    return false
   }
+}
+
+async function runAdminTransaction<T>(
+  fn: (client: any) => Promise<T>
+): Promise<T> {
+  const client = prisma as any
+  if (typeof client.$transaction === 'function') {
+    return client.$transaction((tx: any) => fn(tx))
+  }
+  return fn(client)
 }
 
 // ── Auth applied once here — rate limiting is applied in index.ts ─────────
@@ -580,35 +610,31 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
+      const parsedQuery = adminDlqInspectQuerySchema.safeParse(req.query)
+      if (!parsedQuery.success) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid DLQ inspect query parameters',
+          details: parsedQuery.error.issues,
+        })
+      }
+
       const {
         status,
         eventType,
-        retryCountMin = '0',
-        retryCountMax,
+        retryCountMin: minRetryCount,
+        retryCountMax: maxRetryCount,
         timeRangeStart,
         timeRangeEnd,
-        limit = '50',
-        offset = '0',
-      } = req.query
-
-      const maxLimit = Math.min(Number.parseInt(limit as string) || 50, 500)
-      const pageOffset = Math.max(0, Number.parseInt(offset as string) || 0)
-      const minRetryCount = Math.max(
-        0,
-        Number.parseInt(retryCountMin as string) || 0
-      )
-      const maxRetryCount = retryCountMax
-        ? Number.parseInt(retryCountMax as string)
-        : undefined
+        limit: maxLimit,
+        offset: pageOffset,
+      } = parsedQuery.data
 
       const allEvents = await DeadLetterQueue.getAll()
 
       let filtered = allEvents
 
-      if (
-        status &&
-        ['PENDING', 'RETRIED', 'RESOLVED'].includes(status as string)
-      ) {
+      if (status) {
         filtered = filtered.filter((e) => e.status === status)
       }
 
@@ -622,19 +648,15 @@ router.get(
       }
 
       if (timeRangeStart) {
-        const startDate = new Date(timeRangeStart as string)
-        if (!isNaN(startDate.getTime())) {
-          // e.createdAt is an ISO string (see DeadLetterQueue.toDomain) — parse
-          // before comparing against the Date bound.
-          filtered = filtered.filter((e) => new Date(e.createdAt) >= startDate)
-        }
+        const startDate = new Date(timeRangeStart)
+        // e.createdAt is an ISO string (see DeadLetterQueue.toDomain) — parse
+        // before comparing against the Date bound.
+        filtered = filtered.filter((e) => new Date(e.createdAt) >= startDate)
       }
 
       if (timeRangeEnd) {
-        const endDate = new Date(timeRangeEnd as string)
-        if (!isNaN(endDate.getTime())) {
-          filtered = filtered.filter((e) => new Date(e.createdAt) <= endDate)
-        }
+        const endDate = new Date(timeRangeEnd)
+        filtered = filtered.filter((e) => new Date(e.createdAt) <= endDate)
       }
 
       const items = filtered.slice(pageOffset, pageOffset + maxLimit)
@@ -818,7 +840,15 @@ router.post(
       }
 
       logger.info('[Admin] Event manually resolved', { eventId })
-      auditLog(req, res, 'DLQ_RESOLVE', 'success', { eventId })
+      const audited = await auditLog(req, res, 'DLQ_RESOLVE', 'success', {
+        eventId,
+      })
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       res.status(200).json({
         success: true,
@@ -1103,13 +1133,25 @@ router.post(
         failed,
       })
 
-      auditLog(req, res, 'DLQ_REPLAY_COMPLETED', 'success', {
-        requestedCount: eventIds.length,
-        replayedCount: targetEvents.length,
-        blockedCount: eventIds.length - targetEvents.length,
-        resolved,
-        failed,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'DLQ_REPLAY_COMPLETED',
+        'success',
+        {
+          requestedCount: eventIds.length,
+          replayedCount: targetEvents.length,
+          blockedCount: eventIds.length - targetEvents.length,
+          resolved,
+          failed,
+        }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       res.status(200).json({
         success: true,
@@ -1256,7 +1298,7 @@ router.post(
       }
 
       if (!scopes.every((scope) => hasAdminScope(adminAuth, scope))) {
-        auditLog(req, res, 'CREATE_ADMIN_KEY', 'denied', {
+        await auditLog(req, res, 'CREATE_ADMIN_KEY', 'denied', {
           requestedScopes: scopes,
         })
         return res.status(403).json({
@@ -1274,30 +1316,35 @@ router.post(
       const tokenPrefix =
         'sha256:' + crypto.createHash('sha256').update(rawToken).digest('hex')
 
-      const key = await prisma.adminApiKey.create({
-        data: {
-          name,
-          role,
-          scopes,
-          hash,
-          tokenPrefix,
-          expiresAt: expiresAt ? new Date(expiresAt) : null,
-        },
-        select: {
-          id: true,
-          name: true,
-          role: true,
-          scopes: true,
-          expiresAt: true,
-          createdAt: true,
-        },
-      })
+      const key = await runAdminTransaction(async (tx) => {
+        const audited = await auditLog(
+          req,
+          res,
+          'CREATE_ADMIN_KEY',
+          'success',
+          { name, role, scopes },
+          tx
+        )
+        if (!audited) throw new AuditPersistenceError('CREATE_ADMIN_KEY')
 
-      auditLog(req, res, 'CREATE_ADMIN_KEY', 'success', {
-        keyId: key.id,
-        name,
-        role,
-        scopes,
+        return tx.adminApiKey.create({
+          data: {
+            name,
+            role,
+            scopes,
+            hash,
+            tokenPrefix,
+            expiresAt: expiresAt ? new Date(expiresAt) : null,
+          },
+          select: {
+            id: true,
+            name: true,
+            role: true,
+            scopes: true,
+            expiresAt: true,
+            createdAt: true,
+          },
+        })
       })
 
       // Raw token returned ONCE — caller must store it securely.
@@ -1351,7 +1398,7 @@ router.delete(
 
       const existing = await prisma.adminApiKey.findUnique({
         where: { id },
-        select: { id: true, name: true, revokedAt: true },
+        select: { id: true, name: true, scopes: true, revokedAt: true },
       })
 
       if (!existing) {
@@ -1366,16 +1413,40 @@ router.delete(
           .json({ success: false, error: 'Admin key is already revoked' })
       }
 
-      await prisma.adminApiKey.update({
-        where: { id },
-        data: { revokedAt: new Date() },
+      if (
+        !existing.scopes.every((scope) =>
+          hasAdminScope(adminAuth, scope as Parameters<typeof hasAdminScope>[1])
+        )
+      ) {
+        await auditLog(req, res, 'REVOKE_ADMIN_KEY', 'denied', {
+          keyId: id,
+          scopes: existing.scopes,
+        })
+        return res.status(403).json({
+          success: false,
+          error:
+            'Cannot revoke an admin key with scopes beyond your own privileges',
+        })
+      }
+
+      await runAdminTransaction(async (tx) => {
+        const audited = await auditLog(
+          req,
+          res,
+          'REVOKE_ADMIN_KEY',
+          'success',
+          { keyId: id, name: existing.name },
+          tx
+        )
+        if (!audited) throw new AuditPersistenceError('REVOKE_ADMIN_KEY')
+
+        await tx.adminApiKey.update({
+          where: { id },
+          data: { revokedAt: new Date() },
+        })
       })
 
       logger.info('[Admin] Admin key revoked', {
-        keyId: id,
-        name: existing.name,
-      })
-      auditLog(req, res, 'REVOKE_ADMIN_KEY', 'success', {
         keyId: id,
         name: existing.name,
       })
@@ -1441,6 +1512,22 @@ router.post(
           .json({ success: false, error: 'Cannot rotate a revoked key' })
       }
 
+      if (
+        !existing.scopes.every((scope) =>
+          hasAdminScope(adminAuth, scope as Parameters<typeof hasAdminScope>[1])
+        )
+      ) {
+        await auditLog(req, res, 'ROTATE_ADMIN_KEY', 'denied', {
+          keyId: id,
+          scopes: existing.scopes,
+        })
+        return res.status(403).json({
+          success: false,
+          error:
+            'Cannot rotate an admin key with scopes beyond your own privileges',
+        })
+      }
+
       const crypto = await import('node:crypto')
       const bcrypt = await import('bcryptjs')
 
@@ -1450,38 +1537,53 @@ router.post(
       const tokenPrefix =
         'sha256:' + crypto.createHash('sha256').update(rawToken).digest('hex')
 
-      // Create new key with same properties
-      const newKey = await prisma.adminApiKey.create({
-        data: {
-          name: `${existing.name} (rotated)`,
-          role: existing.role,
-          scopes: existing.scopes,
-          hash,
-          tokenPrefix,
-          expiresAt: existing.expiresAt,
-        },
-        select: {
-          id: true,
-          name: true,
-          role: true,
-          scopes: true,
-          expiresAt: true,
-          createdAt: true,
-        },
-      })
+      const newKey = await runAdminTransaction(async (tx) => {
+        // Persist the audit row before mutating so a failure leaves the old
+        // key active and creates no replacement. Inside a real transaction the
+        // audit row and key mutations commit or roll back together.
+        const audited = await auditLog(
+          req,
+          res,
+          'ROTATE_ADMIN_KEY',
+          'success',
+          {
+            oldKeyId: id,
+            name: existing.name,
+            role: existing.role,
+            scopes: existing.scopes,
+          },
+          tx
+        )
+        if (!audited) throw new AuditPersistenceError('ROTATE_ADMIN_KEY')
 
-      // Revoke old key
-      await prisma.adminApiKey.update({
-        where: { id },
-        data: { revokedAt: new Date() },
+        const created = await tx.adminApiKey.create({
+          data: {
+            name: `${existing.name} (rotated)`,
+            role: existing.role,
+            scopes: existing.scopes,
+            hash,
+            tokenPrefix,
+            expiresAt: existing.expiresAt,
+          },
+          select: {
+            id: true,
+            name: true,
+            role: true,
+            scopes: true,
+            expiresAt: true,
+            createdAt: true,
+          },
+        })
+
+        await tx.adminApiKey.update({
+          where: { id },
+          data: { revokedAt: new Date() },
+        })
+
+        return created
       })
 
       logger.info('[Admin] Admin key rotated', {
-        oldKeyId: id,
-        newKeyId: newKey.id,
-      })
-
-      auditLog(req, res, 'ROTATE_ADMIN_KEY', 'success', {
         oldKeyId: id,
         newKeyId: newKey.id,
       })
@@ -1663,7 +1765,7 @@ router.get(
 router.post(
   '/fiat/providers/:name/failover',
   requireAdminScope('fiat:write'),
-  (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
       return res
@@ -1682,10 +1784,19 @@ router.post(
 
     try {
       const health = adminSetProviderCircuit(name, state)
-      auditLog(req, res, 'FIAT_PROVIDER_FAILOVER', 'success', {
-        provider: name,
-        state,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'FIAT_PROVIDER_FAILOVER',
+        'success',
+        { provider: name, state }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
       res.status(200).json({ success: true, data: health })
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error'
@@ -1814,6 +1925,17 @@ router.put(
             'Each policy must provide non-negative numeric perTxnMax, dailyMax, monthlyMax, maxTxnsPerHour, maxTxnsPerDay and a non-empty currency',
         })
       }
+      // #914: offRampOverrides must be a strict, finite, non-negative object
+      // and the base and effective OFF_RAMP limits must keep
+      // perTxnMax <= dailyMax <= monthlyMax.
+      const limitsCheck = validateFiatLimitPolicyLimits(p)
+      if (!limitsCheck.ok) {
+        return res.status(400).json({
+          success: false,
+          error: `Policy ${p.tier}: ${limitsCheck.error}`,
+        })
+      }
+      p.offRampOverrides = limitsCheck.offRampOverrides
     }
 
     try {
@@ -1856,9 +1978,19 @@ router.put(
         })
       }
 
-      await auditLog(req, res, 'UPDATE_FIAT_LIMIT_POLICIES', 'success', {
-        policies: updated,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'UPDATE_FIAT_LIMIT_POLICIES',
+        'success',
+        { policies: updated }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       return res
         .status(200)
@@ -1931,11 +2063,23 @@ router.post(
         },
       })
 
-      await auditLog(req, res, 'OVERRIDE_USER_KYC_TIER', 'success', {
-        userId,
-        tier: profile.tier,
-        reviewNote: profile.reviewNote,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'OVERRIDE_USER_KYC_TIER',
+        'success',
+        {
+          userId,
+          tier: profile.tier,
+          reviewNote: profile.reviewNote,
+        }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       return res.status(200).json({
         success: true,
@@ -1986,7 +2130,8 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { status, kind, priority, userId, limit, offset } = req.query
+      const { status, kind, priority, userId } = req.query
+      const { limit, offset } = parseLimitOffsetParams(req.query)
       const { listOps } = await import('../outbox/service')
 
       const result = await listOps({
@@ -1994,8 +2139,8 @@ router.get(
         kind: kind as any,
         priority: priority as any,
         userId: userId as string | undefined,
-        limit: limit ? parseInt(limit as string, 10) : undefined,
-        offset: offset ? parseInt(offset as string, 10) : undefined,
+        limit,
+        offset,
       })
 
       auditLog(req, res, 'OUTBOX_LIST', 'success', {
@@ -2108,7 +2253,19 @@ router.post(
     try {
       const { forceRetry } = await import('../outbox/service')
       const op = await forceRetry(req.params.id)
-      auditLog(req, res, 'OUTBOX_FORCE_RETRY', 'success', { opId: op.id })
+      const audited = await auditLog(
+        req,
+        res,
+        'OUTBOX_FORCE_RETRY',
+        'success',
+        { opId: op.id }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
       res.status(200).json({ success: true, data: op })
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error'
@@ -2138,7 +2295,15 @@ router.post(
     try {
       const { cancelOp } = await import('../outbox/service')
       const op = await cancelOp(req.params.id)
-      auditLog(req, res, 'OUTBOX_CANCEL', 'success', { opId: op.id })
+      const audited = await auditLog(req, res, 'OUTBOX_CANCEL', 'success', {
+        opId: op.id,
+      })
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
       res.status(200).json({ success: true, data: op })
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error'
@@ -2442,11 +2607,23 @@ router.post(
         )
       )
 
-      auditLog(req, res, 'REVOKE_ALL_USER_SESSIONS', 'success', {
-        userId: req.params.id,
-        count: sessions.length,
-        reason: req.body?.reason ?? 'admin_action',
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'REVOKE_ALL_USER_SESSIONS',
+        'success',
+        {
+          userId: req.params.id,
+          count: sessions.length,
+          reason: req.body?.reason ?? 'admin_action',
+        }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       res.status(200).json({
         success: true,
@@ -2485,14 +2662,11 @@ router.get(
       const to = req.query.to as string | undefined
       const correlationId = req.query.correlationId as string | undefined
       const batchKey = req.query.batchKey as string | undefined
-      const page = Math.max(
-        1,
-        parseInt((req.query.page as string) ?? '1', 10) || 1
-      )
-      const limit = Math.min(
-        50,
-        Math.max(1, parseInt((req.query.limit as string) ?? '10', 10) || 10)
-      )
+      const page = parsePageParam(req.query.page)
+      const { limit } = parseLimitOffsetParams(req.query, {
+        defaultLimit: 10,
+        maxLimit: 50,
+      })
       const skip = (page - 1) * limit
 
       const where: any = {}
@@ -2643,7 +2817,9 @@ router.get(
               : 0
             availableXlm = bal - liab
           }
-        } catch {}
+        } catch (err) {
+          logger.debug('Failed to fetch sponsor account for reserve dashboard', { err })
+        }
         perSponsor.push({
           sponsorAccount,
           activeCount: info.count,
@@ -2848,35 +3024,83 @@ router.post(
         .status(401)
         .json({ success: false, error: 'Admin authentication required' })
     }
+
+    // #915: require an Idempotency-Key so a double-click or client retry can
+    // never enqueue a second CRITICAL on-chain sweep.
+    const idemKey = emergencySweepIdempotencyKeySchema.safeParse(
+      req.get('Idempotency-Key')
+    )
+    if (!idemKey.success) {
+      return res.status(400).json({
+        success: false,
+        error:
+          req.get('Idempotency-Key') === undefined
+            ? 'Idempotency-Key header is required'
+            : (idemKey.error.issues[0]?.message ?? 'Invalid Idempotency-Key'),
+      })
+    }
+
+    const parsed = emergencySweepBodySchema.safeParse(req.body ?? {})
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid emergency sweep request',
+        details: parsed.error.issues.map((issue) => ({
+          field: issue.path.join('.'),
+          message: issue.message,
+        })),
+      })
+    }
+
+    const { fromTier, toTier, asset, assetIssuer, amount, reason } = parsed.data
     try {
-      const { fromTier, toTier, asset, assetIssuer, amount, reason } = req.body
       const { executeEmergencySweep } = await import('../jobs/treasurySweep')
-      await executeEmergencySweep(
+      const result = await executeEmergencySweep(
         fromTier,
         toTier,
         asset,
         amount,
         adminAuth.name,
-        reason ?? 'manual_admin_action',
-        assetIssuer
+        reason,
+        assetIssuer,
+        { idempotencyKey: idemKey.data }
       )
-      auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'success', {
+      await auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'success', {
         fromTier,
         toTier,
         asset,
+        assetIssuer,
         amount,
+        reason,
+        sweepId: result.sweepId,
+        outboxOpId: result.outboxOpId,
+        duplicate: result.duplicate,
       })
-      res.status(201).json({
+      return res.status(result.duplicate ? 200 : 201).json({
         success: true,
-        data: { status: 'submitted' },
+        data: {
+          status: 'submitted',
+          sweepId: result.sweepId,
+          outboxOpId: result.outboxOpId,
+          duplicate: result.duplicate,
+        },
         timestamp: new Date().toISOString(),
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error'
-      auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'failure', {
+      await auditLog(req, res, 'TREASURY_EMERGENCY_SWEEP', 'failure', {
+        fromTier,
+        toTier,
+        asset,
+        amount,
         error: message,
       })
-      res.status(400).json({ success: false, error: message })
+      const status =
+        error instanceof Error &&
+        error.name === 'EmergencySweepIdempotencyConflictError'
+          ? 409
+          : 400
+      return res.status(status).json({ success: false, error: message })
     }
   }
 )
@@ -3005,12 +3229,24 @@ router.post(
         req.body?.confirmation,
         adminAuth.name
       )
-      auditLog(req, res, 'TREASURY_POLICY_ENABLE', 'success', {
-        policyId: policy.id,
-        fromTier: policy.fromTier,
-        toTier: policy.toTier,
-        version: policy.version,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'TREASURY_POLICY_ENABLE',
+        'success',
+        {
+          policyId: policy.id,
+          fromTier: policy.fromTier,
+          toTier: policy.toTier,
+          version: policy.version,
+        }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
       res.status(200).json({
         success: true,
         data: policy,
@@ -3050,10 +3286,19 @@ router.post(
         newSignerKey,
         adminAuth.name
       )
-      auditLog(req, res, 'TREASURY_SIGNER_ROTATION_INITIATE', 'success', {
-        rotationId: rotation.id,
-        treasuryAccountId,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'TREASURY_SIGNER_ROTATION_INITIATE',
+        'success',
+        { rotationId: rotation.id, treasuryAccountId }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
       res.status(201).json({
         success: true,
         data: rotation,
@@ -3086,9 +3331,19 @@ router.post(
     try {
       const { finalizeRotation } = await import('../treasury/signerRotation')
       const rotation = await finalizeRotation(req.params.id, adminAuth.name)
-      auditLog(req, res, 'TREASURY_SIGNER_ROTATION_FINALIZE', 'success', {
-        rotationId: req.params.id,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'TREASURY_SIGNER_ROTATION_FINALIZE',
+        'success',
+        { rotationId: req.params.id }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
       res.status(200).json({
         success: true,
         data: rotation,
@@ -3122,8 +3377,8 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { channel, status, recipient, userId, category, limit, offset } =
-        req.query
+      const { channel, status, recipient, userId, category } = req.query
+      const { limit, offset } = parseLimitOffsetParams(req.query)
 
       const result = await messageDeliveryService.listMessages({
         channel: channel as any,
@@ -3131,8 +3386,8 @@ router.get(
         recipient: recipient as string | undefined,
         userId: userId as string | undefined,
         category: category as string | undefined,
-        limit: limit ? parseInt(limit as string, 10) : undefined,
-        offset: offset ? parseInt(offset as string, 10) : undefined,
+        limit,
+        offset,
       })
 
       auditLog(req, res, 'MESSAGES_LIST', 'success', {
@@ -3391,11 +3646,12 @@ router.get(
         .json({ success: false, error: 'Admin authentication required' })
     }
     try {
-      const { status, limit, offset } = req.query
+      const { status } = req.query
+      const { limit, offset } = parseLimitOffsetParams(req.query)
       const result = await listErasureRequests({
         status: status as any,
-        limit: limit ? parseInt(limit as string) : undefined,
-        offset: offset ? parseInt(offset as string) : undefined,
+        limit,
+        offset,
       })
 
       res.json({
@@ -3446,10 +3702,19 @@ router.post(
 
       const request = await createErasureRequest(userId, adminAuth.name, reason)
 
-      auditLog(req, res, 'CREATE_ERASURE_REQUEST', 'success', {
-        requestId: request.id,
-        userId,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'CREATE_ERASURE_REQUEST',
+        'success',
+        { requestId: request.id, userId }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       res.status(201).json({
         success: true,
@@ -3493,9 +3758,19 @@ router.post(
 
       const request = await approveErasureRequest(id, adminAuth.name)
 
-      auditLog(req, res, 'APPROVE_ERASURE_REQUEST', 'success', {
-        requestId: id,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'APPROVE_ERASURE_REQUEST',
+        'success',
+        { requestId: id }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       res.json({
         success: true,
@@ -3558,9 +3833,19 @@ router.post(
         rejectionReason
       )
 
-      auditLog(req, res, 'REJECT_ERASURE_REQUEST', 'success', {
-        requestId: id,
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'REJECT_ERASURE_REQUEST',
+        'success',
+        { requestId: id }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       res.json({
         success: true,
@@ -3625,10 +3910,16 @@ router.post(
 
       const summary = await executeErasure(id, adminAuth.name, confirm)
 
-      auditLog(req, res, 'EXECUTE_ERASURE', 'success', {
+      const audited = await auditLog(req, res, 'EXECUTE_ERASURE', 'success', {
         requestId: id,
         summary,
       })
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       res.json({
         success: true,
@@ -3705,11 +3996,11 @@ import {
 /**
  * GET /api/admin/referrals/review
  * List referral conversions flagged for manual review.
- * Required scope: read
+ * Required scope: referrals:read
  */
 router.get(
   '/referrals/review',
-  requireAdminScope('read'),
+  requireAdminScope('referrals:read'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
@@ -3740,11 +4031,11 @@ router.get(
 /**
  * POST /api/admin/referrals/review/:id/approve
  * Approve a referral conversion after manual review.
- * Required scope: write
+ * Required scope: referrals:write
  */
 router.post(
   '/referrals/review/:id/approve',
-  requireAdminScope('write'),
+  requireAdminScope('referrals:write'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
@@ -3783,13 +4074,13 @@ router.post(
 /**
  * POST /api/admin/referrals/review/:id/reject
  * Reject a referral conversion after manual review.
- * Required scope: write
+ * Required scope: referrals:write
  *
  * Body: { rejectionReason: string }
  */
 router.post(
   '/referrals/review/:id/reject',
-  requireAdminScope('write'),
+  requireAdminScope('referrals:write'),
   async (req: Request, res: Response) => {
     const adminAuth = getAdminAuth(res)
     if (!adminAuth) {
@@ -3929,9 +4220,19 @@ router.post(
         : 'unknown'
 
       featureFlagManager.emergencyDisableAll(reason.trim(), adminIdentity)
-      auditLog(req, res, 'EMERGENCY_DISABLE_ALL_FEATURE_FLAGS', 'success', {
-        reason: reason.trim(),
-      })
+      const audited = await auditLog(
+        req,
+        res,
+        'EMERGENCY_DISABLE_ALL_FEATURE_FLAGS',
+        'success',
+        { reason: reason.trim() }
+      )
+      if (!audited) {
+        return res.status(500).json({
+          success: false,
+          error: 'Failed to persist admin audit log',
+        })
+      }
 
       res.status(200).json({
         success: true,

@@ -39,6 +39,8 @@
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
+import { addCadence, type Cadence } from '../utils/cadence'
+
 export type VolatilityRegime = 'LOW' | 'NORMAL' | 'HIGH'
 export type ContributionPolicy = 'FIXED' | 'ADAPTIVE'
 export type CatchUpMode = 'SKIP' | 'ACCUMULATE' | 'RETRY'
@@ -150,8 +152,11 @@ export function computeVolatilityRegime(input: RegimeInput): VolatilityRegime {
 
   if (recentValues.length === 0) return 'NORMAL'
 
+  // `recentValues` is a chronological trailing window: percentiles come from
+  // the sorted copy, but the "latest" observation is the last element of the
+  // original array (not its maximum).
   const sorted = [...recentValues].sort((a, b) => a - b)
-  const latest = sorted[sorted.length - 1]!
+  const latest = recentValues[recentValues.length - 1]!
 
   // Compute percentiles from the trailing window if not provided
   const p25 =
@@ -161,6 +166,7 @@ export function computeVolatilityRegime(input: RegimeInput): VolatilityRegime {
     sorted[Math.floor(sorted.length * 0.75)] ??
     sorted[sorted.length - 1]!
 
+  if (latest === p25 && latest === p75) return 'NORMAL'
   if (latest <= p25) return 'HIGH' // Low value → buy more
   if (latest >= p75) return 'LOW' // High value → buy less
   return 'NORMAL'
@@ -353,6 +359,19 @@ export function computeContribution(
     reasoning += ` | +${accumulated} accumulated run(s) (${extraAmount.toFixed(2)} added)`
   }
 
+  // 4b. Re-apply the documented ceiling after drawdown doubling and
+  // accumulated-run catch-up, both of which can push appliedAmount above
+  // the promised bound (#889). Ceiling-only (not floor): a paused run's
+  // intentional 0 must never be pulled *up* toward the floor, but if
+  // accumulation re-inflates it past the ceiling, the ceiling still
+  // applies — the acceptance criterion is "never exceeds the ceiling",
+  // full stop, not "unless it was paused first".
+  const ceiling = baselineAmount * DEFAULT_CEILING_FRACTION
+  if (appliedAmount > ceiling) {
+    reasoning += ` | Clamped from ${appliedAmount.toFixed(2)} to ceiling ${ceiling.toFixed(2)} (${DEFAULT_CEILING_FRACTION}x baseline)`
+    appliedAmount = ceiling
+  }
+
   // 5. Allocation legs
   const allocationLegs =
     plan.allocationMap && appliedAmount > 0
@@ -418,30 +437,29 @@ export function computeContribution(
 export function computeNextRunAfterSkip(
   catchUpMode: CatchUpMode,
   currentNextRunAt: Date,
-  cadenceDays: number,
-  accumulatedRuns: number
+  cadence: Cadence,
+  accumulatedRuns: number,
+  anchorDay = currentNextRunAt.getUTCDate(),
+  now = currentNextRunAt
 ): { nextRunAt: Date; accumulatedRuns: number } {
   switch (catchUpMode) {
     case 'RETRY':
       // Don't advance nextRunAt — the same run will be retried next sweep.
       return { nextRunAt: currentNextRunAt, accumulatedRuns }
 
-    case 'SKIP':
-      // Advance nextRunAt, discard the missed run.
-      return {
-        nextRunAt: new Date(
-          currentNextRunAt.getTime() + cadenceDays * 24 * 60 * 60 * 1000
-        ),
-        accumulatedRuns: 0,
+    case 'SKIP': {
+      let nextRunAt = addCadence(cadence, currentNextRunAt, anchorDay)
+      while (nextRunAt <= now) {
+        nextRunAt = addCadence(cadence, nextRunAt, anchorDay)
       }
+      return { nextRunAt, accumulatedRuns: 0 }
+    }
 
     case 'ACCUMULATE': {
       // Advance nextRunAt, increment accumulated runs (capped).
       const newAccumulated = Math.min(accumulatedRuns + 1, MAX_ACCUMULATED_RUNS)
       return {
-        nextRunAt: new Date(
-          currentNextRunAt.getTime() + cadenceDays * 24 * 60 * 60 * 1000
-        ),
+        nextRunAt: addCadence(cadence, currentNextRunAt, anchorDay),
         accumulatedRuns: newAccumulated,
       }
     }

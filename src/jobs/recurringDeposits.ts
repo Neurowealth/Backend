@@ -11,11 +11,10 @@ import { scheduleResilientJob } from './resilientScheduler'
 import { executeDeposit } from '../controllers/transaction-controller'
 import { publishUserEvent } from '../events/publisher'
 import { EVENT_TYPE_TOPIC } from '../events/types'
-import { addCadence } from '../utils/cadence'
+import { addCadence, cadenceAnchorDay } from '../utils/cadence'
 import {
   computeContribution,
   computeNextRunAfterSkip,
-  cadenceToDays,
   shouldAutoPause,
   AUTO_PAUSE_THRESHOLD,
   type SmartDcaConfig,
@@ -126,7 +125,11 @@ async function resumeInterruptedPlan(
       where: { id: plan.id },
       data: {
         lastRunStatus: 'executed',
-        nextRunAt: addCadence(plan.cadence, new Date()),
+        nextRunAt: addCadence(
+          plan.cadence,
+          plan.nextRunAt,
+          cadenceAnchorDay(plan)
+        ),
       },
     })
     logger.info(
@@ -152,14 +155,33 @@ async function resumeInterruptedPlan(
  * Returns null when insufficient history.
  */
 async function loadRegimeInput(
-  userId: string,
+  plan: RecurringDepositPlan,
   now: Date
 ): Promise<RegimeInput | null> {
   const WINDOW_DAYS = 30
   const fromDate = new Date(now.getTime() - WINDOW_DAYS * 24 * 60 * 60 * 1000)
 
+  const user = await db.user.findUnique({
+    where: { id: plan.userId },
+    select: { network: true },
+  })
+  if (!user) return null
+
+  const scope = {
+    assetSymbol: plan.assetSymbol,
+    network: user.network,
+    fetchedAt: { gte: fromDate, lte: now },
+  }
+  // Choose one stable reference protocol for the entire window.
+  const reference = await db.protocolRate.findFirst({
+    where: scope,
+    orderBy: [{ protocolName: 'asc' }, { fetchedAt: 'desc' }],
+    select: { protocolName: true },
+  })
+  if (!reference) return null
+
   const rates = await db.protocolRate.findMany({
-    where: { fetchedAt: { gte: fromDate } },
+    where: { ...scope, protocolName: reference.protocolName },
     select: { supplyApy: true },
     orderBy: { fetchedAt: 'asc' },
   })
@@ -310,7 +332,7 @@ async function executePlan(plan: RecurringDepositPlan): Promise<void> {
   let drawdownInput: DrawdownInput | null = null
 
   if (policy === 'ADAPTIVE') {
-    regimeInput = await loadRegimeInput(plan.userId, now)
+    regimeInput = await loadRegimeInput(plan, now)
     drawdownInput = await loadDrawdownInput(plan.userId, now)
   }
 
@@ -325,12 +347,13 @@ async function executePlan(plan: RecurringDepositPlan): Promise<void> {
 
   // ── Drawdown pause: skip and reschedule ─────────────────────────────
   if (decision.pausedOnDrawdown) {
-    const cadenceDays = cadenceToDays(plan.cadence)
     const next = computeNextRunAfterSkip(
       config.catchUpMode,
       plan.nextRunAt,
-      cadenceDays,
-      config.accumulatedRuns
+      plan.cadence,
+      config.accumulatedRuns,
+      cadenceAnchorDay(plan),
+      now
     )
 
     await db.recurringDepositPlan.update({
@@ -361,16 +384,18 @@ async function executePlan(plan: RecurringDepositPlan): Promise<void> {
 
   // ── Zero-amount run (edge case) ─────────────────────────────────────
   if (decision.appliedAmount <= 0) {
-    const cadenceDays = cadenceToDays(plan.cadence)
     const next = computeNextRunAfterSkip(
       config.catchUpMode,
       plan.nextRunAt,
-      cadenceDays,
-      config.accumulatedRuns
+      plan.cadence,
+      config.accumulatedRuns,
+      cadenceAnchorDay(plan),
+      now
     )
     await db.recurringDepositPlan.update({
       where: { id: plan.id },
       data: {
+        lastRunStatus: 'skipped_zero_amount',
         nextRunAt: next.nextRunAt,
         accumulatedRuns: next.accumulatedRuns,
       },
@@ -413,7 +438,11 @@ async function executePlan(plan: RecurringDepositPlan): Promise<void> {
     })
 
     if (result.status === 'CONFIRMED') {
-      const nextRunAt = addCadence(plan.cadence, now)
+      const nextRunAt = addCadence(
+        plan.cadence,
+        plan.nextRunAt,
+        cadenceAnchorDay(plan)
+      )
       await db.recurringDepositPlan.update({
         where: { id: plan.id },
         data: {
@@ -467,7 +496,11 @@ async function executePlan(plan: RecurringDepositPlan): Promise<void> {
         where: { id: plan.id },
         data: {
           lastRunStatus: 'pending_confirmation',
-          nextRunAt: addCadence(plan.cadence, now),
+          nextRunAt: addCadence(
+            plan.cadence,
+            plan.nextRunAt,
+            cadenceAnchorDay(plan)
+          ),
           consecutiveFailures: 0,
         },
       })
@@ -481,7 +514,11 @@ async function executePlan(plan: RecurringDepositPlan): Promise<void> {
       // Approval resolution (execute/reject/cancel/expire) is handled by the
       // approvals workflow; rescheduling here ensures the plan remains on its
       // cadence without duplicate approval requests for this occurrence.
-      const nextRunAt = addCadence(plan.cadence, now)
+      const nextRunAt = addCadence(
+        plan.cadence,
+        plan.nextRunAt,
+        cadenceAnchorDay(plan)
+      )
       await db.recurringDepositPlan.update({
         where: { id: plan.id },
         data: {
@@ -516,15 +553,22 @@ async function executePlan(plan: RecurringDepositPlan): Promise<void> {
         where: { id: plan.id },
         data: {
           lastRunStatus: 'pending_confirmation',
-          nextRunAt: addCadence(plan.cadence, now),
+          nextRunAt: addCadence(
+            plan.cadence,
+            plan.nextRunAt,
+            cadenceAnchorDay(plan)
+          ),
           consecutiveFailures: 0,
         },
       })
-      logger.warn('[RecurringDeposit] Dispatch error carries an in-flight hash', {
-        planId: plan.id,
-        userId: plan.userId,
-        txHash,
-      })
+      logger.warn(
+        '[RecurringDeposit] Dispatch error carries an in-flight hash',
+        {
+          planId: plan.id,
+          userId: plan.userId,
+          txHash,
+        }
+      )
       return
     }
     const isInsufficientFunds =
@@ -540,7 +584,9 @@ async function executePlan(plan: RecurringDepositPlan): Promise<void> {
 
 /**
  * Mark a plan as failed and dispatch notifications.
- * Increments consecutiveFailures for backoff/auto-pause.
+ * Increments consecutiveFailures and applies exponential backoff to nextRunAt:
+ * min(2^n hours, cadence). SKIP/ACCUMULATE plans advance nextRunAt to the
+ * next normal occurrence on failure, matching their documented catch-up semantics.
  */
 async function failPlan(
   plan: RecurringDepositPlan,
@@ -548,12 +594,51 @@ async function failPlan(
   decision?: ContributionDecision
 ): Promise<void> {
   const newFailureCount = ((plan as any).consecutiveFailures ?? 0) + 1
+  const catchUpMode: string = (plan as any).catchUpMode ?? 'RETRY'
+  const accumulatedRuns: number = (plan as any).accumulatedRuns ?? 0
+  const now = new Date()
+
+  // Compute backoff for RETRY: 2^(n-1) hours, capped at the full cadence length.
+  // SKIP and ACCUMULATE advance to the next scheduled occurrence instead.
+  let finalNextRunAt: Date
+  let finalAccumulatedRuns: number
+
+  if (catchUpMode === 'SKIP' || catchUpMode === 'ACCUMULATE') {
+    // Reuse the standard skip state machine — treats this failure as a skipped run.
+    const result = computeNextRunAfterSkip(
+      catchUpMode as any,
+      plan.nextRunAt,
+      plan.cadence,
+      accumulatedRuns,
+      cadenceAnchorDay(plan),
+      now
+    )
+    finalNextRunAt = result.nextRunAt
+    finalAccumulatedRuns = result.accumulatedRuns
+  } else {
+    // RETRY: exponential backoff from now, never re-queue at the original time.
+    // Cap at the full cadence period: WEEKLY=7d, BIWEEKLY=14d, MONTHLY=30d.
+    const cadenceCapMs =
+      plan.cadence === 'WEEKLY'
+        ? 7 * 24 * 60 * 60 * 1000
+        : plan.cadence === 'BIWEEKLY'
+          ? 14 * 24 * 60 * 60 * 1000
+          : 30 * 24 * 60 * 60 * 1000
+    const backoffMs = Math.min(
+      Math.pow(2, newFailureCount - 1) * 60 * 60 * 1000,
+      cadenceCapMs
+    )
+    finalNextRunAt = new Date(now.getTime() + backoffMs)
+    finalAccumulatedRuns = accumulatedRuns
+  }
 
   await db.recurringDepositPlan.update({
     where: { id: plan.id },
     data: {
       lastRunStatus: reason,
       consecutiveFailures: newFailureCount,
+      nextRunAt: finalNextRunAt,
+      accumulatedRuns: finalAccumulatedRuns,
     },
   })
 
@@ -660,6 +745,7 @@ export async function processRecurringDeposits(): Promise<void> {
 
       recordBackgroundJob(jobName, 'failed', durationMs / 1000)
       recordJobFailure(jobName, durationMs, error)
+      // Rethrow so resilientScheduler retries and records the run as failed (#772)
       throw error
     }
   })

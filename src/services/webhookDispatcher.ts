@@ -1,6 +1,6 @@
-import crypto from 'node:crypto'
 import db from '../db'
 import { logger } from '../utils/logger'
+import { fullJitterDelayMs, randomUUID } from '../utils/rng'
 import { buildSignatureHeader } from '../utils/webhookSignature'
 import { validateSsrfUrl } from '../utils/ssrfGuard'
 import type { WebhookEvent } from '../validators/webhook-validators'
@@ -12,12 +12,15 @@ import {
   getSubscriptionHealth,
 } from './webhookCircuitBreaker'
 
-const MAX_ATTEMPTS = parseInt(process.env.WEBHOOK_MAX_ATTEMPTS || '6')
-const BASE_DELAY_MS = parseInt(process.env.WEBHOOK_BASE_DELAY_MS || '1000')
+const MAX_ATTEMPTS = parseInt(process.env.WEBHOOK_MAX_ATTEMPTS || '6', 10)
+const BASE_DELAY_MS = parseInt(process.env.WEBHOOK_BASE_DELAY_MS || '1000', 10)
 const DELIVERY_TIMEOUT_MS = parseInt(
   process.env.WEBHOOK_DELIVERY_TIMEOUT_MS || '10000'
 )
-const WORKER_POOL_SIZE = parseInt(process.env.WEBHOOK_WORKER_POOL_SIZE || '5')
+const WORKER_POOL_SIZE = parseInt(
+  process.env.WEBHOOK_WORKER_POOL_SIZE || '5',
+  10
+)
 
 interface SubscriptionRow {
   id: string
@@ -33,7 +36,7 @@ async function sleep(ms: number): Promise<void> {
 
 function fullJitterDelay(attempt: number): number {
   const max = BASE_DELAY_MS * 2 ** (attempt - 1)
-  return Math.floor(Math.random() * max)
+  return fullJitterDelayMs(max)
 }
 
 function getSigningSecrets(sub: SubscriptionRow): string[] {
@@ -166,7 +169,7 @@ export async function deliverToSubscription(
   }
 
   const payload = JSON.stringify(payloadObj)
-  const deliveryId = crypto.randomUUID()
+  const deliveryId = randomUUID()
   const firstFailedAt = new Date()
 
   const delivery = await (db as any).webhookDelivery.create({
