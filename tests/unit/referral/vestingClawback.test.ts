@@ -10,6 +10,7 @@ import {
   expireStaleClawbacks,
   sweepVestingTranchesAndClawbacks,
 } from '../../../src/referral/vesting'
+import { logger } from '../../../src/utils/logger'
 import {
   checkAndActivateOnDeposit,
   payoutActivatedConversions,
@@ -47,6 +48,7 @@ jest.mock('../../../src/outbox/dispatcher', () => ({
 }))
 
 const mockDb = db as any
+const mockLogger = logger as unknown as { error: jest.Mock }
 const mockGetWallet = getWalletByUserId as jest.Mock
 
 describe('Referral Reward Vesting & Early-Withdrawal Clawback (#364)', () => {
@@ -173,17 +175,17 @@ describe('Referral Reward Vesting & Early-Withdrawal Clawback (#364)', () => {
       // Newest snapshot is $100, 1 hour ago dipped to $0 during rebalance, 2 hours ago was $100
       mockDb.yieldSnapshot.findMany.mockResolvedValue([
         {
-          timestamp: new Date('2026-10-27T03:00:00.000Z'),
+          snapshotAt: new Date('2026-10-27T03:00:00.000Z'),
           principalAmount: new Decimal(100),
           yieldAmount: new Decimal(0),
         },
         {
-          timestamp: new Date('2026-10-27T02:00:00.000Z'),
+          snapshotAt: new Date('2026-10-27T02:00:00.000Z'),
           principalAmount: new Decimal(0),
           yieldAmount: new Decimal(0),
         },
         {
-          timestamp: new Date('2026-10-27T01:00:00.000Z'),
+          snapshotAt: new Date('2026-10-27T01:00:00.000Z'),
           principalAmount: new Decimal(100),
           yieldAmount: new Decimal(0),
         },
@@ -205,17 +207,17 @@ describe('Referral Reward Vesting & Early-Withdrawal Clawback (#364)', () => {
       // Latest snapshot at vestsAt is >= $10 (re-deposited), even though older snapshots were $0
       mockDb.yieldSnapshot.findMany.mockResolvedValue([
         {
-          timestamp: new Date('2026-11-26T00:00:00.000Z'),
+          snapshotAt: new Date('2026-11-26T00:00:00.000Z'),
           principalAmount: new Decimal(25),
           yieldAmount: new Decimal(0),
         },
         {
-          timestamp: new Date('2026-11-25T23:00:00.000Z'),
+          snapshotAt: new Date('2026-11-25T23:00:00.000Z'),
           principalAmount: new Decimal(0),
           yieldAmount: new Decimal(0),
         },
         {
-          timestamp: new Date('2026-11-25T22:00:00.000Z'),
+          snapshotAt: new Date('2026-11-25T22:00:00.000Z'),
           principalAmount: new Decimal(0),
           yieldAmount: new Decimal(0),
         },
@@ -236,17 +238,17 @@ describe('Referral Reward Vesting & Early-Withdrawal Clawback (#364)', () => {
     it('marks sustained drop when M = 3 consecutive snapshots are below threshold', async () => {
       mockDb.yieldSnapshot.findMany.mockResolvedValue([
         {
-          timestamp: new Date('2026-11-26T00:00:00.000Z'),
+          snapshotAt: new Date('2026-11-26T00:00:00.000Z'),
           principalAmount: new Decimal(2),
           yieldAmount: new Decimal(0),
         },
         {
-          timestamp: new Date('2026-11-25T23:00:00.000Z'),
+          snapshotAt: new Date('2026-11-25T23:00:00.000Z'),
           principalAmount: new Decimal(2),
           yieldAmount: new Decimal(0),
         },
         {
-          timestamp: new Date('2026-11-25T22:00:00.000Z'),
+          snapshotAt: new Date('2026-11-25T22:00:00.000Z'),
           principalAmount: new Decimal(0),
           yieldAmount: new Decimal(0),
         },
@@ -263,6 +265,95 @@ describe('Referral Reward Vesting & Early-Withdrawal Clawback (#364)', () => {
       expect(res.meetsThreshold).toBe(false)
       expect(res.sustainedDrop).toBe(true)
       expect(res.consecutiveBelowCount).toBe(3)
+    })
+
+    it('queries YieldSnapshot by snapshotAt, the real column (#882)', async () => {
+      mockDb.yieldSnapshot.findMany.mockResolvedValue([])
+      mockDb.position.findMany.mockResolvedValue([])
+
+      await evaluateReferredBalanceCheckpoint({
+        referredUserId: 'referred-1',
+        requiresBalanceAtLeast: 10,
+        vestsAt: new Date('2026-11-26T00:00:00.000Z'),
+        requiredConsecutiveSnapshots: 3,
+        database: mockDb,
+      })
+
+      const arg = mockDb.yieldSnapshot.findMany.mock.calls[0][0]
+      expect(arg.where.snapshotAt).toEqual({ lte: expect.any(Date) })
+      expect(arg.where.timestamp).toBeUndefined()
+      expect(arg.orderBy).toEqual({ snapshotAt: 'desc' })
+      expect(arg.select).toEqual({
+        snapshotAt: true,
+        principalAmount: true,
+        yieldAmount: true,
+      })
+    })
+
+    it('reads historical checkpoints, so a dip is caught even when live balances look healthy (#882)', async () => {
+      // Live positions would pass the threshold...
+      mockDb.position.findMany.mockResolvedValue([
+        { depositedAmount: new Decimal(100), yieldEarned: new Decimal(0) },
+      ])
+      // ...but the snapshots at vestsAt show the balance stayed below it.
+      mockDb.yieldSnapshot.findMany.mockResolvedValue([
+        {
+          snapshotAt: new Date('2026-11-26T00:00:00.000Z'),
+          principalAmount: new Decimal(1),
+          yieldAmount: new Decimal(0),
+        },
+        {
+          snapshotAt: new Date('2026-11-25T23:00:00.000Z'),
+          principalAmount: new Decimal(1),
+          yieldAmount: new Decimal(0),
+        },
+        {
+          snapshotAt: new Date('2026-11-25T22:00:00.000Z'),
+          principalAmount: new Decimal(1),
+          yieldAmount: new Decimal(0),
+        },
+      ])
+
+      const res = await evaluateReferredBalanceCheckpoint({
+        referredUserId: 'referred-1',
+        requiresBalanceAtLeast: 10,
+        vestsAt: new Date('2026-11-26T00:00:00.000Z'),
+        requiredConsecutiveSnapshots: 3,
+        database: mockDb,
+      })
+
+      expect(res.meetsThreshold).toBe(false)
+      expect(res.sustainedDrop).toBe(true)
+      expect(res.consecutiveBelowCount).toBe(3)
+      // Historical evidence wins: live balances are never consulted.
+      expect(mockDb.position.findMany).not.toHaveBeenCalled()
+    })
+
+    it('logs a checkpoint query failure instead of silently falling back to live balances (#882)', async () => {
+      mockDb.yieldSnapshot.findMany.mockRejectedValue(
+        new Error('Unknown argument `timestamp`')
+      )
+      mockDb.position.findMany.mockResolvedValue([
+        { depositedAmount: new Decimal(100), yieldEarned: new Decimal(0) },
+      ])
+
+      const res = await evaluateReferredBalanceCheckpoint({
+        referredUserId: 'referred-1',
+        requiresBalanceAtLeast: 10,
+        vestsAt: new Date('2026-11-26T00:00:00.000Z'),
+        requiredConsecutiveSnapshots: 3,
+        database: mockDb,
+      })
+
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        expect.stringContaining('YieldSnapshot checkpoint query failed'),
+        expect.objectContaining({
+          referredUserId: 'referred-1',
+          error: 'Unknown argument `timestamp`',
+        })
+      )
+      // Degradation still works, it is just no longer silent.
+      expect(res.meetsThreshold).toBe(true)
     })
   })
 
