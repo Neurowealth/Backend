@@ -5,7 +5,7 @@ import {
   buildRevokeSponsorship,
   assertBalancedSponsorship,
 } from '../../../src/stellar/sponsorship'
-import { Asset } from '@stellar/stellar-sdk'
+import { Asset, BASE_FEE } from '@stellar/stellar-sdk'
 
 jest.mock('../../../src/utils/logger', () => ({
   logger: {
@@ -62,6 +62,36 @@ describe('sponsorship builders', () => {
     expect(ops.length).toBe(1)
     // balanced check: no begin/end, but should not be unbalanced negative
     expect(assertBalancedSponsorship(ops)).toBe(true)
+  })
+
+  it('scales sponsorship transaction fees by the dispatcher multiplier', () => {
+    const create = buildSponsoredCreateAccount({
+      newAccountId: newAccount,
+      sponsorKeypair: sponsor,
+      feeMultiplier: 4,
+    })
+    const trustline = buildSponsoredTrustline({
+      accountId: newAccount,
+      asset: new Asset('USDC', sponsor.publicKey()),
+      sponsorKeypair: sponsor,
+      feeMultiplier: 4,
+    })
+    const revoke = buildRevokeSponsorship({
+      sponsorKeypair: sponsor,
+      accountId: newAccount,
+      ledgerKey: `${newAccount}:ACCOUNT`,
+      feeMultiplier: 4,
+    })
+
+    expect((create as any).fee).toBe(
+      String(4 * Number(BASE_FEE) * (create as any).operations.length)
+    )
+    expect((trustline as any).fee).toBe(
+      String(4 * Number(BASE_FEE) * (trustline as any).operations.length)
+    )
+    expect((revoke as any).fee).toBe(
+      String(4 * Number(BASE_FEE) * (revoke as any).operations.length)
+    )
   })
 
   it('assertBalancedSponsorship fails on partial sandwich', () => {
