@@ -27,29 +27,55 @@ const MAX_ATTACHMENT_REFS = 10
 async function validateAttachmentRefs(
   refs: string[] | undefined,
   userId: string
-): Promise<{ valid: boolean; error?: string }> {
+): Promise<{ valid: boolean; status?: number; error?: string }> {
   if (!refs || refs.length === 0) return { valid: true }
   if (refs.length > MAX_ATTACHMENT_REFS) {
     return {
       valid: false,
+      status: 400,
       error: `Cannot attach more than ${MAX_ATTACHMENT_REFS} files per message`,
     }
   }
   // Ownership check: each ref must be a TicketAttachment owned by this user.
   // `attachmentRefs` stores UUIDs referencing pre-uploaded attachments scoped to the user.
-  const owned = (await (db as any).ticketAttachment?.findMany?.({
-    where: { id: { in: refs }, userId },
+  // Fail closed if the TicketAttachment model/delegate is unavailable so arbitrary
+  // or unowned refs are never accepted silently (#874).
+  const attachmentDelegate = (db as any).ticketAttachment
+  if (
+    !attachmentDelegate ||
+    typeof attachmentDelegate.findMany !== 'function'
+  ) {
+    logger.warn(
+      '[SupportTicket] TicketAttachment model unavailable; rejecting attachmentRefs (fail closed)',
+      { userId, refCount: refs.length }
+    )
+    return {
+      valid: false,
+      status: 503,
+      error: 'Support ticket attachments are currently unavailable',
+    }
+  }
+
+  const uniqueRefs = Array.from(new Set(refs))
+  const owned = (await attachmentDelegate.findMany({
+    where: { id: { in: uniqueRefs }, userId },
     select: { id: true },
   })) as { id: string }[] | undefined
 
-  if (owned === undefined) {
-    // TicketAttachment model not yet deployed — skip ownership check but still
-    // accept the refs. Remove this branch once the model is in production.
-    return { valid: true }
+  if (!Array.isArray(owned)) {
+    logger.warn(
+      '[SupportTicket] TicketAttachment ownership lookup returned invalid result; rejecting attachmentRefs (fail closed)',
+      { userId, refCount: refs.length }
+    )
+    return {
+      valid: false,
+      status: 503,
+      error: 'Support ticket attachments are currently unavailable',
+    }
   }
 
   const ownedIds = new Set(owned.map((a) => a.id))
-  const foreign = refs.filter((r) => !ownedIds.has(r))
+  const foreign = uniqueRefs.filter((r) => !ownedIds.has(r))
   if (foreign.length > 0) {
     logger.warn('[SupportTicket] IDOR attempt: foreign attachment refs', {
       userId,
@@ -57,6 +83,7 @@ async function validateAttachmentRefs(
     })
     return {
       valid: false,
+      status: 400,
       error: 'One or more attachment refs are invalid or do not belong to you',
     }
   }
@@ -94,7 +121,7 @@ router.post(
 
     const refCheck = await validateAttachmentRefs(attachmentRefs, userId)
     if (!refCheck.valid) {
-      res.status(400).json({ error: refCheck.error })
+      res.status(refCheck.status ?? 400).json({ error: refCheck.error })
       return
     }
 
@@ -232,7 +259,7 @@ router.post(
 
     const refCheck = await validateAttachmentRefs(attachmentRefs, userId)
     if (!refCheck.valid) {
-      res.status(400).json({ error: refCheck.error })
+      res.status(refCheck.status ?? 400).json({ error: refCheck.error })
       return
     }
 

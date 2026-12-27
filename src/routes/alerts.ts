@@ -15,6 +15,8 @@ import {
   alertIdParamSchema,
   alertUserParamSchema,
   compositeAlertRuleSchema,
+  snoozeAlertSchema,
+  acknowledgeAlertSchema,
 } from '../validators/alert-validators'
 import {
   buildPaginationMeta,
@@ -259,9 +261,27 @@ import {
   listAlertFires,
 } from '../controllers/alert-ack-controller'
 
-// Snooze, Ack, and Fire history endpoints (#366)
-router.post('/:id/snooze', snoozeAlertRule)
-router.post('/:id/ack', acknowledgeAlert)
-router.get('/:id/fires', listAlertFires)
+// Snooze, Ack, and Fire history endpoints (#366, #872)
+router.post(
+  '/:id/snooze',
+  requireAuth,
+  requireScope('alerts:manage'),
+  validate({ params: alertIdParamSchema, body: snoozeAlertSchema }),
+  snoozeAlertRule
+)
+router.post(
+  '/:id/ack',
+  requireAuth,
+  requireScope('alerts:manage'),
+  validate({ params: alertIdParamSchema, body: acknowledgeAlertSchema }),
+  acknowledgeAlert
+)
+router.get(
+  '/:id/fires',
+  requireAuth,
+  requireScope('alerts:manage'),
+  validate({ params: alertIdParamSchema, query: paginationSchema }),
+  listAlertFires
+)
 
 export default router

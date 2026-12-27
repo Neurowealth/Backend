@@ -123,3 +123,54 @@ export const alertIdParamSchema = z.object({
 export const alertUserParamSchema = z.object({
   userId: z.string().uuid('Invalid user ID format'),
 })
+
+export const ALERT_MAX_SNOOZE_DAYS = 30
+export const ALERT_MAX_SNOOZE_MINUTES = ALERT_MAX_SNOOZE_DAYS * 24 * 60
+
+export const ALERT_ACK_SOURCES = [
+  'API',
+  'WHATSAPP',
+  'TELEGRAM',
+  'EMAIL',
+  'WEBHOOK',
+  'DASHBOARD',
+] as const
+
+export const snoozeAlertSchema = z
+  .object({
+    durationMinutes: z
+      .number()
+      .int('durationMinutes must be an integer')
+      .min(1, 'durationMinutes must be a positive integer')
+      .max(
+        ALERT_MAX_SNOOZE_MINUTES,
+        `durationMinutes cannot exceed ${ALERT_MAX_SNOOZE_MINUTES} (${ALERT_MAX_SNOOZE_DAYS} days)`
+      )
+      .optional(),
+    until: z
+      .string()
+      .refine((val) => !Number.isNaN(Date.parse(val)), {
+        message: 'until must be a valid ISO date string',
+      })
+      .refine((val) => Date.parse(val) > Date.now(), {
+        message: 'until must be in the future',
+      })
+      .optional(),
+    reason: z.string().trim().min(1).max(500).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.durationMinutes === undefined && data.until === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['durationMinutes'],
+        message: 'Must provide durationMinutes or until date',
+      })
+    }
+  })
+
+export const acknowledgeAlertSchema = z.object({
+  fireId: z.string().uuid('Invalid alert fire ID').optional(),
+  note: z.string().trim().max(1000).optional(),
+  ackToken: z.string().trim().min(1).max(512).optional(),
+  source: z.enum(ALERT_ACK_SOURCES).default('API'),
+})
