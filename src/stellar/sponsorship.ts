@@ -31,6 +31,12 @@ export class SponsorCapacityExhaustedError extends Error {
   }
 }
 
+function scaledBaseFee(feeMultiplier: number): string {
+  return String(
+    BigInt(BASE_FEE) * BigInt(Math.max(1, Math.round(feeMultiplier)))
+  )
+}
+
 function getSponsorSecretKeys(): string[] {
   const raw =
     process.env.STELLAR_SPONSOR_KEYS ||
@@ -86,15 +92,21 @@ export function buildSponsoredCreateAccount(params: {
   startingBalance?: string
   /** Live sequence number of the sponsor account (from getAccount). */
   sponsorSequence?: string
+  feeMultiplier?: number
 }): ReturnType<typeof TransactionBuilder.prototype.build> {
-  const { newAccountId, sponsorKeypair, startingBalance = '0' } = params
+  const {
+    newAccountId,
+    sponsorKeypair,
+    startingBalance = '0',
+    feeMultiplier = 1,
+  } = params
   const sponsorAccount = new Account(
     sponsorKeypair.publicKey(),
     params.sponsorSequence ?? '0'
   )
 
   const tx = new TransactionBuilder(sponsorAccount, {
-    fee: BASE_FEE,
+    fee: scaledBaseFee(feeMultiplier),
     networkPassphrase: getNetworkPassphrase(),
   })
     .addOperation(
@@ -152,15 +164,16 @@ export function buildSponsoredTrustline(params: {
   sponsorKeypair: Keypair
   /** Live sequence number of the sponsor account (from getAccount). */
   sponsorSequence?: string
+  feeMultiplier?: number
 }): ReturnType<typeof TransactionBuilder.prototype.build> {
-  const { accountId, asset, sponsorKeypair } = params
+  const { accountId, asset, sponsorKeypair, feeMultiplier = 1 } = params
   const sponsorAccount = new Account(
     sponsorKeypair.publicKey(),
     params.sponsorSequence ?? '0'
   )
 
   const tx = new TransactionBuilder(sponsorAccount, {
-    fee: BASE_FEE,
+    fee: scaledBaseFee(feeMultiplier),
     networkPassphrase: getNetworkPassphrase(),
   })
     .addOperation(
@@ -198,8 +211,9 @@ export function buildRevokeSponsorship(params: {
   ledgerKey: string
   /** Live sequence number of the sponsor account (from getAccount). */
   sponsorSequence?: string
+  feeMultiplier?: number
 }): ReturnType<typeof TransactionBuilder.prototype.build> {
-  const { sponsorKeypair, ledgerKey, accountId } = params
+  const { sponsorKeypair, ledgerKey, accountId, feeMultiplier = 1 } = params
   const sponsorAccount = new Account(
     sponsorKeypair.publicKey(),
     params.sponsorSequence ?? '0'
@@ -254,7 +268,7 @@ export function buildRevokeSponsorship(params: {
   }
 
   const tx = new TransactionBuilder(sponsorAccount, {
-    fee: BASE_FEE,
+    fee: scaledBaseFee(feeMultiplier),
     networkPassphrase: getNetworkPassphrase(),
   })
     .addOperation(revokeOp)

@@ -18,12 +18,16 @@ jest.mock('../../../src/db', () => ({
   __esModule: true,
   default: {
     treasuryAccount: { findFirst: jest.fn() },
-    reserveSponsorship: { create: jest.fn(), updateMany: jest.fn() },
+    reserveSponsorship: {
+      create: jest.fn().mockResolvedValue(undefined),
+      updateMany: jest.fn().mockResolvedValue(undefined),
+    },
   },
 }))
 
 jest.mock('../../../src/stellar/wallet', () => ({
   getWalletByUserId: jest.fn(),
+  getKeypairForUser: jest.fn(),
 }))
 
 jest.mock('../../../src/stellar/client', () => ({
@@ -34,16 +38,16 @@ jest.mock('../../../src/stellar/client', () => ({
     .mockResolvedValue({ status: 'success', hash: 'sponsored-tx-hash' }),
   prepareTransaction: jest.fn().mockResolvedValue({ sign: jest.fn() }),
   simulateTransaction: jest.fn().mockResolvedValue({}),
-  getAccount: jest.fn().mockResolvedValue({}),
+  getAccount: jest.fn().mockResolvedValue({ sequenceNumber: () => '1' }),
   getNetworkPassphrase: jest
     .fn()
     .mockReturnValue('Test SDF Network ; September 2015'),
 }))
 
 jest.mock('../../../src/stellar/sponsorship', () => ({
-  buildSponsoredCreateAccount: jest.fn().mockReturnValue({}),
-  buildSponsoredTrustline: jest.fn().mockReturnValue({}),
-  buildRevokeSponsorship: jest.fn().mockReturnValue({}),
+  buildSponsoredCreateAccount: jest.fn().mockReturnValue({ sign: jest.fn() }),
+  buildSponsoredTrustline: jest.fn().mockReturnValue({ sign: jest.fn() }),
+  buildRevokeSponsorship: jest.fn().mockReturnValue({ sign: jest.fn() }),
   getSponsorKeypairs: () => [{ publicKey: () => 'GSPONSOR_ACCOUNT' }],
 }))
 
@@ -331,6 +335,50 @@ describe('executeOutboxPayload — table-driven dispatch (#693)', () => {
     expect(result.status).toBe('success')
     expect(result.hash).toBe('platform:liquidation:loan-1:1')
     expect(onSubmitted).toHaveBeenCalledWith(result.hash)
+  })
+
+  it('forwards the dispatcher fee multiplier to sponsorship builders', async () => {
+    const payloads = [
+      {
+        method: 'sponsor_create_account',
+        newAccountId: Keypair.random().publicKey(),
+        sponsorAccount: 'GSPONSOR_ACCOUNT',
+        sponsoredId: 'user-1',
+        ledgerKey: 'ledger-account',
+        xlmReserved: 1,
+      },
+      {
+        method: 'sponsor_trustline',
+        accountId: Keypair.random().publicKey(),
+        sponsorAccount: 'GSPONSOR_ACCOUNT',
+        sponsoredId: 'user-1',
+        assetCode: 'USDC',
+        assetIssuer: Keypair.random().publicKey(),
+        ledgerKey: 'ledger-trustline',
+        xlmReserved: 1,
+      },
+      {
+        method: 'revoke_sponsorship',
+        sponsoredId: Keypair.random().publicKey(),
+        sponsorAccount: 'GSPONSOR_ACCOUNT',
+        ledgerKey: 'ledger-account:ACCOUNT',
+      },
+    ]
+
+    for (const payload of payloads) {
+      await executeOutboxPayload(payload as any, 4, onSubmitted)
+    }
+
+    const sponsorship = await import('../../../src/stellar/sponsorship')
+    expect(sponsorship.buildSponsoredCreateAccount).toHaveBeenCalledWith(
+      expect.objectContaining({ feeMultiplier: 4 })
+    )
+    expect(sponsorship.buildSponsoredTrustline).toHaveBeenCalledWith(
+      expect.objectContaining({ feeMultiplier: 4 })
+    )
+    expect(sponsorship.buildRevokeSponsorship).toHaveBeenCalledWith(
+      expect.objectContaining({ feeMultiplier: 4 })
+    )
   })
 
   it.each([

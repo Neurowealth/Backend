@@ -249,6 +249,7 @@ export async function executeOutboxPayload(
         sponsorKeypair: sponsor,
         startingBalance: '0',
         sponsorSequence: sponsorAccount.sequenceNumber(),
+        feeMultiplier,
       })
       const sponsoredSigner = await getKeypairForUser(payload.sponsoredId)
       const result = await submitSponsoredTransaction(
@@ -279,6 +280,7 @@ export async function executeOutboxPayload(
         asset,
         sponsorKeypair: sponsor,
         sponsorSequence: sponsorAccount.sequenceNumber(),
+        feeMultiplier,
       })
       const sponsoredSigner = await getKeypairForUser(payload.sponsoredId)
       const result = await submitSponsoredTransaction(
@@ -308,6 +310,7 @@ export async function executeOutboxPayload(
         accountId: payload.sponsoredId,
         ledgerKey: payload.ledgerKey,
         sponsorSequence: sponsorAccount.sequenceNumber(),
+        feeMultiplier,
       })
       const result = await submitSponsoredTransaction(tx, sponsor)
       await db.reserveSponsorship
@@ -319,7 +322,7 @@ export async function executeOutboxPayload(
       return result
     }
     case 'treasury_sweep':
-      return submitTreasurySweepPayment(payload)
+      return submitTreasurySweepPayment(payload, feeMultiplier)
     case 'treasury_signer_rotation':
       return submitTreasurySignerRotation(payload)
     default: {
@@ -335,16 +338,19 @@ export async function executeOutboxPayload(
  * Moves funds from one treasury tier's account to another via a plain
  * Stellar payment. Uses explicit public keys from the payload (#944).
  */
-async function submitTreasurySweepPayment(payload: {
-  fromTier: string
-  toTier: string
-  fromPublicKey?: string
-  toPublicKey?: string
-  asset: string
-  assetIssuer?: string
-  amount: number
-  sweepId: string
-}): Promise<TransactionResult> {
+async function submitTreasurySweepPayment(
+  payload: {
+    fromTier: string
+    toTier: string
+    fromPublicKey?: string
+    toPublicKey?: string
+    asset: string
+    assetIssuer?: string
+    amount: number
+    sweepId: string
+  },
+  feeMultiplier: number
+): Promise<TransactionResult> {
   // Explicit keys from #944; fall back to tier lookup for any legacy row.
   let fromPublicKey = payload.fromPublicKey
   let toPublicKey = payload.toPublicKey
@@ -369,6 +375,10 @@ async function submitTreasurySweepPayment(payload: {
     toPublicKey = toAccount.publicKey
   }
 
+  if (!fromPublicKey || !toPublicKey) {
+    throw new Error('Treasury sweep requires source and destination accounts')
+  }
+
   const signer = getSponsorKeypair(fromPublicKey)
   const source = await getAccount(fromPublicKey)
   if (payload.asset !== 'XLM' && !payload.assetIssuer) {
@@ -382,7 +392,9 @@ async function submitTreasurySweepPayment(payload: {
       : new Asset(payload.asset, payload.assetIssuer!)
 
   const tx = new TransactionBuilder(source, {
-    fee: BASE_FEE,
+    fee: String(
+      BigInt(BASE_FEE) * BigInt(Math.max(1, Math.round(feeMultiplier)))
+    ),
     networkPassphrase: getNetworkPassphrase(),
   })
     .addOperation(
