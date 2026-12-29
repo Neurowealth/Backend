@@ -97,4 +97,36 @@ describe('feeOracle helpers', () => {
     expect(got.aggressiveBaseFee).toBe(600)
     expect(got.congestionLevel).toBe('high')
   })
+
+  it('handles zero, negative, and boundary fee values without escalating', () => {
+    // minFee <= 0 must not divide by zero or escalate congestion
+    expect(deriveCongestionLevel(0, 0, 1000, 'low', true)).toBe('low')
+    expect(deriveCongestionLevel(0, -100, 500, 'low', true)).toBe('low')
+
+    // Exact capacity thresholds (0.5 -> elevated, 0.7 -> high, 0.85 -> severe)
+    expect(deriveCongestionLevel(0.4999, 100, 100, 'low', true)).toBe('low')
+    expect(deriveCongestionLevel(0.5, 100, 100, 'low', true)).toBe('elevated')
+    expect(deriveCongestionLevel(0.7, 100, 100, 'low', true)).toBe('high')
+    expect(deriveCongestionLevel(0.85, 100, 100, 'low', true)).toBe('severe')
+
+    // Exact fee spread ratio thresholds (1.5 -> elevated, 2.0 -> high, 3.0 -> severe)
+    expect(deriveCongestionLevel(0, 100, 149.9999, 'low', true)).toBe('low')
+    expect(deriveCongestionLevel(0, 100, 150, 'low', true)).toBe('elevated')
+    expect(deriveCongestionLevel(0, 100, 200, 'low', true)).toBe('high')
+    expect(deriveCongestionLevel(0, 100, 300, 'low', true)).toBe('severe')
+  })
+
+  it('isStale respects exact TTL + 1000ms grace boundary', () => {
+    const now = 1_700_000_000_000
+    const snap: FeeSnapshot = {
+      recommendedBaseFee: 100,
+      aggressiveBaseFee: 150,
+      congestionLevel: 'low',
+      ledgerCapacityUsage: 0,
+      sampledAt: new Date(now - 31000).toISOString(),
+      ttlMs: 30000,
+    }
+    expect(isStale(snap, now)).toBe(false)
+    expect(isStale(snap, now + 1)).toBe(true)
+  })
 })
